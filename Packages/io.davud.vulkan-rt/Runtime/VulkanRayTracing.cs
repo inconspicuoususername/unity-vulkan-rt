@@ -20,6 +20,7 @@ namespace VulkanRT
         [DllImport(Plugin)] private static extern void VRT_TableSetTexture(int slot, IntPtr texture);
         [DllImport(Plugin)] private static extern void VRT_TableSetBuffer(int slot, IntPtr buffer, uint size);
         [DllImport(Plugin)] private static extern void VRT_TableClear(int slot);
+        [DllImport(Plugin)] private static extern void VRT_TableRetire(int slot);
         [DllImport(Plugin)] private static extern void VRT_SetPipelineCachePath(string path);
 
         private static bool? s_Available;
@@ -89,5 +90,9 @@ namespace VulkanRT
 
         // The descriptor stays as it was (the table is partially bound); the shader must stop reading the slot.
         public static void ClearTableSlot(int slot) => VRT_TableClear(slot);
+
+        // Call as soon as no new work reads the slot, before Clear. Until then the plugin keeps the slot's buffer marked in use every
+        // build, so Unity doesn't free it under traces that only read it through the table.
+        public static void RetireTableSlot(int slot) => VRT_TableRetire(slot);
     }
 }

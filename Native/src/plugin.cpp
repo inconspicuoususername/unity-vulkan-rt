@@ -570,10 +570,14 @@ SceneDesc g_Scene;
 struct TableWrite
 {
     int slot;
-    int kind; // 0 texture, 1 buffer, 2 clear
+    int kind; // 0 texture, 1 buffer, 2 clear, 3 retire (the caller stopped using the slot; its descriptor stays until a clear)
     void* resource;
 };
 std::vector<TableWrite> g_TableWrites;
+// Render thread only: Unity buffers that table slots in use point at. Unity only knows a buffer is in use when it's accessed, so each
+// build accesses all of them; otherwise Unity may free a buffer that only traces read, such as a static batch's combined mesh when
+// play mode ends, while traces still in flight read it.
+std::unordered_map<int, void*> g_LiveBuffers;
 
 struct Slot
 {
@@ -861,6 +865,9 @@ void BuildScene()
     std::vector<PendingTable> table;
     for (const TableWrite& w : writes)
     {
+        if (w.kind == 1) g_LiveBuffers[w.slot] = w.resource;
+        else g_LiveBuffers.erase(w.slot);
+        if (w.kind == 3) continue;
         PendingTable t{w};
         if (w.kind == 0 && !g_Vk->AccessTexture(w.resource, UnityVulkanWholeImage, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT, kUnityVulkanResourceAccess_PipelineBarrier, &t.image))
@@ -869,6 +876,11 @@ void BuildScene()
                 kUnityVulkanResourceAccess_PipelineBarrier, &t.buffer))
         { Log(true, "Table slot %d: AccessBuffer failed", w.slot); continue; }
         table.push_back(t);
+    }
+    for (auto& [slot, resource] : g_LiveBuffers)
+    {
+        UnityVulkanBuffer unused;
+        g_Vk->AccessBuffer(resource, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT, kUnityVulkanResourceAccess_PipelineBarrier, &unused);
     }
     // Resource table descriptors. A cleared slot keeps its old descriptor: the table is partially bound and the caller stops using it.
     for (const PendingTable& t : table)
@@ -1762,6 +1774,12 @@ UNITY_INTERFACE_EXPORT void VRT_TableClear(int slot)
 {
     std::lock_guard lock(g_SceneLock);
     g_TableWrites.push_back({slot, 2, nullptr});
+}
+
+UNITY_INTERFACE_EXPORT void VRT_TableRetire(int slot)
+{
+    std::lock_guard lock(g_SceneLock);
+    g_TableWrites.push_back({slot, 3, nullptr});
 }
 
 UNITY_INTERFACE_EXPORT void VRT_SetScene(const MeshDesc* meshes, int meshCount, const GeometryDesc* geometries, int geometryCount,
