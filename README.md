@@ -1,0 +1,35 @@
+# Unity Vulkan RT
+
+Native rendering plugin for Unity that allows hardware raytracing on Unity's VK renderer, as Unity has no ray tracing on Vulkan.
+
+## What it does
+
+The plugin enables ray queries, ray tracing pipelines when available, BDAs, scalar block layout, 16-bit types and descriptor indexing, plus synchronization2, dynamic rendering and extended dynamic state for NRI.
+
+The plugin (`GfxPluginVulkanRT.so`) is preloaded by Unity and intercepts Vulkan initialization to add RT features. Unity can't compile ray query or ray tracing shaders for Vulkan, so `VulkanRTProgram` runs DXC-compiled SPIR-V in place of a carrier compute shader's dispatch. The carrier is an ordinary compute shader declaring the same resources by name. The plugin remaps the program's bindings onto the carrier's descriptor sets and adds its own set, including TLAS, dispatch size, resource table. A program is either a ray query compute shader or a ray tracing pipeline whose raygen traverses with ray queries and shades with callables.
+
+Since we can't directly use any Unity-provided acceleration structures, `VulkanRTScene` builds BLASes from Unity's own mesh buffers and a TLAS per frame. The plugin also supports bindless resources using a table of 65536 sampled images and 65536 storage buffers
+
+For NRD, `VulkanRT.Nrd.NrdDenoiser` runs NVIDIA's NRD (REBLUR, RELAX, SIGMA, REFERENCE) on Unity's command buffer through NRI's Vulkan wrapper and NRD's own integration layer.
+
+## Layout
+
+- `Native/`: the plugin (C++20, CMake). `Native/build.sh` builds it and copies a stripped `.so` into the package. NRI and NRD are fetched as dependencies. Building needs CMake 3.24+, Ninja, a C++20 compiler, the Vulkan headers and DXC for NRD's shaders.
+- `Packages/io.davud.vulkan-rt/`: the UPM package (C# API and the prebuilt plugin).
+
+## Using it
+
+Tested on Linux x86_64, on Unity 6.3 on an RTX 5070 Ti
+
+Add the package using Unity's package manager. The editor has to restart the first time, since the plugin must load before Unity creates the device
+
+## Third-party
+
+- Uses the same approach as [this project](https://github.com/Kuan-Mi/UnityDLSSNR/) for hooking shaders
+- NVIDIA NRD and NRI, under the NVIDIA RTX SDKs license are linked into the plugin
+- Unity's native plugin headers, under the Unity Companion License
+
+## TODO
+
+- Programs and NRD frame data slots are never freed
+- One scene (TLAS) for the whole process

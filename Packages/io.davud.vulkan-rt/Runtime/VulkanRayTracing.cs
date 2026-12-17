@@ -1,0 +1,73 @@
+// Entry point to GfxPluginVulkanRT: availability and the bindless resource table.
+using System;
+using System.Runtime.InteropServices;
+using UnityEngine;
+using UnityEngine.Rendering;
+
+namespace VulkanRT
+{
+    public static class VulkanRayTracing
+    {
+        internal const string Plugin = "GfxPluginVulkanRT";
+        private const uint DeviceReady = 64;
+
+        // Slots in each of the two tables (sampled images at binding 0, storage buffers at binding 1).
+        public const int TableCapacity = 65536;
+
+        [DllImport(Plugin)] private static extern uint VRT_GetStatus();
+        [DllImport(Plugin)] private static extern IntPtr VRT_GetError();
+        [DllImport(Plugin)] private static extern int VRT_GetSceneDescSizes();
+        [DllImport(Plugin)] private static extern void VRT_TableSetTexture(int slot, IntPtr texture);
+        [DllImport(Plugin)] private static extern void VRT_TableSetBuffer(int slot, IntPtr buffer, uint size);
+        [DllImport(Plugin)] private static extern void VRT_TableClear(int slot);
+
+        private static bool? s_Available;
+
+        // True when Unity runs on Vulkan and the plugin enabled ray query on its device. The plugin must load before the device is
+        // created, which Unity does for plugins named GfxPlugin*.
+        public static bool IsAvailable => s_Available ??= CheckAvailable();
+
+        // The plugin's last error, or an empty string.
+        public static string LastError
+        {
+            get
+            {
+                try { return Marshal.PtrToStringAnsi(VRT_GetError()) ?? ""; }
+                catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException) { return "plugin not loaded"; }
+            }
+        }
+
+        private static bool CheckAvailable()
+        {
+            if (SystemInfo.graphicsDeviceType != GraphicsDeviceType.Vulkan)
+                return false;
+            try
+            {
+                if ((VRT_GetStatus() & DeviceReady) == 0)
+                    return false;
+                int expected = Marshal.SizeOf<VulkanRTScene.MeshDesc>() << 16 | Marshal.SizeOf<VulkanRTScene.GeometryDesc>() << 8 |
+                    Marshal.SizeOf<VulkanRTScene.InstanceDesc>();
+                if (VRT_GetSceneDescSizes() != expected)
+                {
+                    Debug.LogError($"VulkanRT: the native plugin's scene structs (0x{VRT_GetSceneDescSizes():X}) don't match the C# ones (0x{expected:X}).");
+                    return false;
+                }
+                return true;
+            }
+            catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException)
+            {
+                return false;
+            }
+        }
+
+        // Table writes are queued and applied at the next VulkanRTScene.Build, where the plugin can access Unity's resources.
+        // A texture is bound as a 2D sampled image in SHADER_READ_ONLY_OPTIMAL; pass GetNativeTexturePtr().
+        public static void SetTableTexture(int slot, IntPtr nativeTexture) => VRT_TableSetTexture(slot, nativeTexture);
+
+        // A buffer is bound whole as a storage buffer; pass GraphicsBuffer.GetNativeBufferPtr() or Mesh.GetNative*BufferPtr().
+        public static void SetTableBuffer(int slot, IntPtr nativeBuffer) => VRT_TableSetBuffer(slot, nativeBuffer, 0);
+
+        // The descriptor stays as it was (the table is partially bound); the shader must stop reading the slot.
+        public static void ClearTableSlot(int slot) => VRT_TableClear(slot);
+    }
+}

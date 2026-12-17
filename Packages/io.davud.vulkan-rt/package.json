@@ -1,0 +1,18 @@
+{
+  "name": "io.davud.vulkan-rt",
+  "version": "0.1.0",
+  "displayName": "Vulkan Ray Tracing",
+  "description": "Hardware ray tracing on Unity's Vulkan renderer through a native plugin: enables ray query and ray tracing pipelines on Unity's own device, builds acceleration structures from Unity meshes, keeps a bindless resource table, and runs DXC-compiled SPIR-V in place of a carrier compute shader's dispatch.",
+  "unity": "6000.3",
+  "keywords": [
+    "vulkan",
+    "raytracing",
+    "linux"
+  ],
+  "author": {
+    "name": "davud"
+  },
+  "dependencies": {
+    "com.unity.mathematics": "1.2.6"
+  }
+}

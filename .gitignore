@@ -1,0 +1,5 @@
+Native/build/
+Native/build-*.log
+Native/compile_commands.json
+.vscode/
+.idea/

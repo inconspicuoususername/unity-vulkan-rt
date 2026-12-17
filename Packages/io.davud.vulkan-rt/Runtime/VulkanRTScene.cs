@@ -1,0 +1,117 @@
+// The plugin's acceleration structures: one TLAS over BLASes built from Unity's own mesh buffers.
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using UnityEngine;
+using UnityEngine.Rendering;
+
+namespace VulkanRT
+{
+    public static unsafe class VulkanRTScene
+    {
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct MeshDesc
+        {
+            public IntPtr VertexBuffer, IndexBuffer;
+            public uint VertexCount, Stride, PositionOffset, Index32, FirstGeometry, GeometryCount;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct GeometryDesc
+        {
+            public uint IndexStart, IndexCount, BaseVertex, Opaque;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct InstanceDesc
+        {
+            public float M00, M01, M02, M03, M10, M11, M12, M13, M20, M21, M22, M23;
+            public uint Mesh, CustomIndex, Mask, Flags;
+        }
+
+        [DllImport(VulkanRayTracing.Plugin)] private static extern int VRT_GetBuildEventId();
+        [DllImport(VulkanRayTracing.Plugin)] private static extern IntPtr VRT_GetBuildCallback();
+        [DllImport(VulkanRayTracing.Plugin)] private static extern void VRT_SetScene(MeshDesc* meshes, int meshCount, GeometryDesc* geometries,
+            int geometryCount, InstanceDesc* instances, int instanceCount);
+
+        private static readonly List<MeshDesc> s_Meshes = new();
+        private static readonly List<GeometryDesc> s_Geometries = new();
+        private static readonly List<InstanceDesc> s_Instances = new();
+        private static readonly Dictionary<(Mesh, ulong), int> s_MeshIndices = new();
+
+        // Starts a new scene description. BLASes persist in the plugin across scenes, keyed by buffers and sub-mesh ranges.
+        public static void Clear()
+        {
+            s_Meshes.Clear();
+            s_Geometries.Clear();
+            s_Instances.Clear();
+            s_MeshIndices.Clear();
+        }
+
+        // Adds a mesh with one geometry per sub-mesh, or returns the index it already has. Bit s of opaqueSubMeshes marks sub-mesh s
+        // opaque (no any-hit). Returns -1 for meshes the plugin can't use: positions must be Float32, and the buffers must exist.
+        public static int AddMesh(Mesh mesh, ulong opaqueSubMeshes = ~0ul)
+        {
+            if (s_MeshIndices.TryGetValue((mesh, opaqueSubMeshes), out int index))
+                return index;
+            index = Describe(mesh, opaqueSubMeshes);
+            s_MeshIndices.Add((mesh, opaqueSubMeshes), index);
+            return index;
+        }
+
+        // customIndex is the shader's InstanceID() / CommittedInstanceID(); mask 0 means 0xFF. flags are VkGeometryInstanceFlagsKHR,
+        // added to TRIANGLE_FACING_CULL_DISABLE.
+        public static void AddInstance(int mesh, Matrix4x4 localToWorld, uint customIndex, uint mask = 0xFF, uint flags = 0)
+        {
+            Matrix4x4 m = localToWorld;
+            s_Instances.Add(new InstanceDesc
+            {
+                M00 = m.m00, M01 = m.m01, M02 = m.m02, M03 = m.m03,
+                M10 = m.m10, M11 = m.m11, M12 = m.m12, M13 = m.m13,
+                M20 = m.m20, M21 = m.m21, M22 = m.m22, M23 = m.m23,
+                Mesh = (uint)mesh, CustomIndex = customIndex, Mask = mask, Flags = flags
+            });
+        }
+
+        // Hands the scene to the plugin and queues the build: new BLASes, this frame's TLAS and pending table writes. Later dispatches
+        // in the same command stream see the new TLAS.
+        public static void Build(CommandBuffer cmd)
+        {
+            var meshes = s_Meshes.ToArray();
+            var geometries = s_Geometries.ToArray();
+            var instances = s_Instances.ToArray();
+            fixed (MeshDesc* pm = meshes)
+            fixed (GeometryDesc* pg = geometries)
+            fixed (InstanceDesc* pi = instances)
+                VRT_SetScene(pm, meshes.Length, pg, geometries.Length, pi, instances.Length);
+            cmd.IssuePluginEventAndData(VRT_GetBuildCallback(), VRT_GetBuildEventId(), IntPtr.Zero);
+        }
+
+        private static int Describe(Mesh mesh, ulong opaque)
+        {
+            if (!mesh.HasVertexAttribute(VertexAttribute.Position) || mesh.GetVertexAttributeFormat(VertexAttribute.Position) != VertexAttributeFormat.Float32)
+                return -1;
+            int stream = mesh.GetVertexAttributeStream(VertexAttribute.Position);
+            IntPtr vertices = mesh.GetNativeVertexBufferPtr(stream), indices = mesh.GetNativeIndexBufferPtr();
+            if (vertices == IntPtr.Zero || indices == IntPtr.Zero)
+                return -1;
+            var desc = new MeshDesc
+            {
+                VertexBuffer = vertices, IndexBuffer = indices, VertexCount = (uint)mesh.vertexCount,
+                Stride = (uint)mesh.GetVertexBufferStride(stream), PositionOffset = (uint)mesh.GetVertexAttributeOffset(VertexAttribute.Position),
+                Index32 = mesh.indexFormat == IndexFormat.UInt32 ? 1u : 0u, FirstGeometry = (uint)s_Geometries.Count, GeometryCount = (uint)mesh.subMeshCount
+            };
+            for (int s = 0; s < mesh.subMeshCount; s++)
+            {
+                SubMeshDescriptor sub = mesh.GetSubMesh(s);
+                s_Geometries.Add(new GeometryDesc
+                {
+                    IndexStart = (uint)sub.indexStart, IndexCount = sub.topology == MeshTopology.Triangles ? (uint)sub.indexCount : 0u,
+                    BaseVertex = (uint)sub.baseVertex, Opaque = s < 64 && (opaque >> s & 1) != 0 ? 1u : 0u
+                });
+            }
+            s_Meshes.Add(desc);
+            return s_Meshes.Count - 1;
+        }
+    }
+}
