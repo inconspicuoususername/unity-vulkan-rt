@@ -75,8 +75,12 @@ namespace VulkanRT
 
         // Hands the scene to the plugin and queues the build: new BLASes, this frame's TLAS and pending table writes. Later dispatches
         // in the same command stream see the new TLAS.
+        // True once a Build has been recorded: swapped programs need a TLAS, and later command buffers run after that build.
+        public static bool HasBuilt { get; private set; }
+
         public static void Build(CommandBuffer cmd)
         {
+            HasBuilt = true;
             var meshes = s_Meshes.ToArray();
             var geometries = s_Geometries.ToArray();
             var instances = s_Instances.ToArray();

@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstdarg>
 #include <cstdlib>
+#include <map>
 #include <memory>
 #include <cstdio>
 #include <cstring>
@@ -129,6 +130,9 @@ VkPhysicalDeviceRayTracingPipelineFeaturesKHR g_AddRtp{VK_STRUCTURE_TYPE_PHYSICA
 VkPhysicalDeviceSynchronization2FeaturesKHR g_AddSync2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES_KHR};
 VkPhysicalDeviceDynamicRenderingFeaturesKHR g_AddDr{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR};
 VkPhysicalDeviceExtendedDynamicStateFeaturesEXT g_AddEds{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT};
+VkPhysicalDeviceOpacityMicromapFeaturesEXT g_AddOmm{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPACITY_MICROMAP_FEATURES_EXT};
+// Opacity micromaps for alpha-tested geometry (VK_EXT_opacity_micromap, which needs synchronization2).
+bool g_Omm;
 std::vector<const char*> g_DeviceExtensions;
 // Ray tracing pipelines run programs with callables; without them only ray query compute programs work.
 bool g_RtPipeline;
@@ -159,7 +163,8 @@ VKAPI_ATTR VkResult VKAPI_CALL HookCreateDevice(VkPhysicalDevice pd, const VkDev
     VkPhysicalDeviceSynchronization2FeaturesKHR qSync2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES_KHR};
     VkPhysicalDeviceDynamicRenderingFeaturesKHR qDr{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR, &qSync2};
     VkPhysicalDeviceExtendedDynamicStateFeaturesEXT qEds{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT, &qDr};
-    VkPhysicalDeviceRayTracingPipelineFeaturesKHR qRtp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR, &qEds};
+    VkPhysicalDeviceOpacityMicromapFeaturesEXT qOmm{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPACITY_MICROMAP_FEATURES_EXT, &qEds};
+    VkPhysicalDeviceRayTracingPipelineFeaturesKHR qRtp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR, &qOmm};
     VkPhysicalDeviceRayQueryFeaturesKHR qRq{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR, &qRtp};
     VkPhysicalDeviceAccelerationStructureFeaturesKHR qAs{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR, &qRq};
     VkPhysicalDeviceVulkan12Features q12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &qAs};
@@ -200,6 +205,8 @@ VKAPI_ATTR VkResult VKAPI_CALL HookCreateDevice(VkPhysicalDevice pd, const VkDev
         enable(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
     }
     else Log(false, "No synchronization2, dynamic rendering or extended dynamic state: NRD is unavailable");
+    g_Omm = nri && qOmm.micromap && supported(VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME);
+    if (g_Omm) enable(VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME);
     // DLSS Ray Reconstruction. Its list can name VK_EXT_buffer_device_address, which must not be enabled next to the core feature.
     static std::vector<std::string> ngx;
     ngx = vrt::RrDeviceExtensions(g_Instance, pd);
@@ -302,10 +309,15 @@ VKAPI_ATTR VkResult VKAPI_CALL HookCreateDevice(VkPhysicalDevice pd, const VkDev
     else if (auto* f = FindInChain<VkPhysicalDeviceExtendedDynamicStateFeaturesEXT>(head, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT))
         f->extendedDynamicState = VK_TRUE;
     else { g_AddEds.pNext = const_cast<void*>(head); g_AddEds.extendedDynamicState = VK_TRUE; head = &g_AddEds; }
+    if (!g_Omm) {}
+    else if (auto* f = FindInChain<VkPhysicalDeviceOpacityMicromapFeaturesEXT>(head, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPACITY_MICROMAP_FEATURES_EXT))
+        f->micromap = VK_TRUE;
+    else { g_AddOmm.pNext = const_cast<void*>(head); g_AddOmm.micromap = VK_TRUE; head = &g_AddOmm; }
     c.pNext = head;
 
     VkResult r = realCreateDevice(pd, &c, alloc, out);
-    Log(r != VK_SUCCESS, "vkCreateDevice with ray query%s on %s -> %d", g_RtPipeline ? " and ray tracing pipelines" : "", props.deviceName, r);
+    Log(r != VK_SUCCESS, "vkCreateDevice with ray query%s%s on %s -> %d", g_RtPipeline ? " and ray tracing pipelines" : "",
+        g_Omm ? " and opacity micromaps" : "", props.deviceName, r);
     if (r != VK_SUCCESS)
         return realCreateDevice(pd, ci, alloc, out);
     g_Device = *out;
@@ -324,6 +336,8 @@ VKAPI_ATTR VkResult VKAPI_CALL HookCreateBuffer(VkDevice d, const VkBufferCreate
     if (!g_Rt) return realCreateBuffer(d, ci, alloc, out);
     VkBufferCreateInfo c = *ci;
     c.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
+    // Micromap bake outputs are Unity buffers too.
+    if (g_Omm) c.usage |= VK_BUFFER_USAGE_MICROMAP_BUILD_INPUT_READ_ONLY_BIT_EXT;
     // Mesh buffers are also read as raw buffers through the resource table.
     if (c.usage & (VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT)) c.usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
     return realCreateBuffer(d, &c, alloc, out);
@@ -403,9 +417,11 @@ PFN_vkGetInstanceProcAddr UNITY_INTERFACE_API InitCallback(PFN_vkGetInstanceProc
     X(vkGetAccelerationStructureBuildSizesKHR) X(vkCmdBuildAccelerationStructuresKHR) X(vkGetAccelerationStructureDeviceAddressKHR) \
     X(vkDestroyShaderModule) X(vkCreatePipelineCache) X(vkGetPipelineCacheData)
 #define RT_PIPELINE_FUNCTIONS(X) X(vkCreateRayTracingPipelinesKHR) X(vkGetRayTracingShaderGroupHandlesKHR) X(vkCmdTraceRaysKHR)
+#define OMM_FUNCTIONS(X) X(vkCreateMicromapEXT) X(vkDestroyMicromapEXT) X(vkCmdBuildMicromapsEXT) X(vkGetMicromapBuildSizesEXT) X(vkFreeMemory)
 #define DECLARE(n) PFN_##n n;
 DEVICE_FUNCTIONS(DECLARE)
 RT_PIPELINE_FUNCTIONS(DECLARE)
+OMM_FUNCTIONS(DECLARE)
 VkPhysicalDeviceRayTracingPipelinePropertiesKHR g_RtProps{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR};
 
 // Programs are recreated on every domain reload, and building the path tracer's pipelines takes seconds, so pipelines go through a cache
@@ -666,11 +682,116 @@ uint64_t MeshKey(const SceneDesc& scene, const MeshDesc& m)
     return h;
 }
 
+// ---------------------------------------------------------------- opacity micromaps
+// C# bakes the micromap data in Unity buffers and creates an array from them; the OMM event builds it. An attachment names an index
+// range by Unity's index buffer pointer plus byte offset, and a BLAS over that range is built with the micromap.
+struct MicromapArray
+{
+    void* data;
+    void* descs;
+    uint32_t count, level, format;
+    VkMicromapEXT handle = VK_NULL_HANDLE;
+    Buffer storage;
+    bool built = false, failed = false;
+};
+struct OmmAttachment
+{
+    std::shared_ptr<MicromapArray> array;
+    void* indices;
+};
+std::mutex g_OmmLock;
+std::unordered_map<uint64_t, std::shared_ptr<MicromapArray>> g_Micromaps;
+std::vector<std::shared_ptr<MicromapArray>> g_OmmPending, g_OmmReleased;
+std::map<std::pair<uint64_t, uint32_t>, OmmAttachment> g_OmmAttached;
+uint64_t g_NextMicromap = 1;
+// Render thread only: released arrays wait until the GPU is past the frames that may still trace BLASes built with them.
+std::vector<std::pair<uint64_t, std::shared_ptr<MicromapArray>>> g_OmmRetired;
+
+void OnOmm(int, void*)
+{
+    if (!g_Omm || !(g_Status & S_DeviceReady) || !EnsureResources()) return;
+    std::vector<std::shared_ptr<MicromapArray>> pending, released;
+    {
+        std::lock_guard lock(g_OmmLock);
+        pending.swap(g_OmmPending);
+        released.swap(g_OmmReleased);
+    }
+    struct Input { std::shared_ptr<MicromapArray> array; UnityVulkanBuffer data, descs; };
+    std::vector<Input> inputs;
+    for (auto& a : pending)
+    {
+        Input in{a};
+        if (!g_Vk->AccessBuffer(a->data, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT, kUnityVulkanResourceAccess_PipelineBarrier, &in.data) ||
+            !g_Vk->AccessBuffer(a->descs, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT, kUnityVulkanResourceAccess_PipelineBarrier, &in.descs))
+        { Log(true, "Micromap: AccessBuffer failed"); a->failed = true; continue; }
+        inputs.push_back(in);
+    }
+    UnityVulkanRecordingState rs;
+    if (!g_Vk->CommandRecordingState(&rs, kUnityVulkanGraphicsQueueAccess_DontCare) || !rs.commandBuffer)
+    {
+        std::lock_guard lock(g_OmmLock);
+        g_OmmPending.insert(g_OmmPending.end(), pending.begin(), pending.end());
+        g_OmmReleased.insert(g_OmmReleased.end(), released.begin(), released.end());
+        return;
+    }
+    for (auto& a : released) g_OmmRetired.push_back({rs.currentFrameNumber, a});
+    for (size_t i = 0; i < g_OmmRetired.size();)
+    {
+        if (g_OmmRetired[i].first > rs.safeFrameNumber) { i++; continue; }
+        MicromapArray& a = *g_OmmRetired[i].second;
+        if (a.handle) vkDestroyMicromapEXT(g_Device, a.handle, nullptr);
+        if (a.storage.buffer) { vkDestroyBuffer(g_Device, a.storage.buffer, nullptr); vkFreeMemory(g_Device, a.storage.memory, nullptr); }
+        a.handle = VK_NULL_HANDLE;
+        a.storage = {};
+        g_OmmRetired[i] = std::move(g_OmmRetired.back());
+        g_OmmRetired.pop_back();
+    }
+    int built = 0;
+    for (Input& in : inputs)
+    {
+        MicromapArray& a = *in.array;
+        VkMicromapUsageEXT usage{a.count, a.level, a.format};
+        VkMicromapBuildInfoEXT bi{VK_STRUCTURE_TYPE_MICROMAP_BUILD_INFO_EXT};
+        bi.type = VK_MICROMAP_TYPE_OPACITY_MICROMAP_EXT;
+        bi.flags = VK_BUILD_MICROMAP_PREFER_FAST_TRACE_BIT_EXT;
+        bi.mode = VK_BUILD_MICROMAP_MODE_BUILD_EXT;
+        bi.usageCountsCount = 1;
+        bi.pUsageCounts = &usage;
+        VkMicromapBuildSizesInfoEXT size{VK_STRUCTURE_TYPE_MICROMAP_BUILD_SIZES_INFO_EXT};
+        vkGetMicromapBuildSizesEXT(g_Device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &bi, &size);
+        Buffer scratch;
+        if (!MakeBuffer(size.micromapSize, VK_BUFFER_USAGE_MICROMAP_STORAGE_BIT_EXT, false, a.storage) ||
+            !MakeBuffer(size.buildScratchSize + g_ScratchAlignment, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false, scratch))
+        { Log(true, "Micromap: allocation failed"); a.failed = true; continue; }
+        VkMicromapCreateInfoEXT ci{VK_STRUCTURE_TYPE_MICROMAP_CREATE_INFO_EXT};
+        ci.buffer = a.storage.buffer;
+        ci.size = size.micromapSize;
+        ci.type = VK_MICROMAP_TYPE_OPACITY_MICROMAP_EXT;
+        if (vkCreateMicromapEXT(g_Device, &ci, nullptr, &a.handle) != VK_SUCCESS) { Log(true, "Micromap: creation failed"); a.failed = true; continue; }
+        g_Garbage.push_back(scratch);
+        bi.dstMicromap = a.handle;
+        bi.data.deviceAddress = AddressOf(in.data.buffer);
+        bi.triangleArray.deviceAddress = AddressOf(in.descs.buffer);
+        bi.triangleArrayStride = 8; // VkMicromapTriangleEXT, which matches D3D12's OMM descriptor the bake writes
+        bi.scratchData.deviceAddress = AlignUp(scratch.address, g_ScratchAlignment);
+        vkCmdBuildMicromapsEXT(rs.commandBuffer, 1, &bi);
+        a.built = true;
+        built++;
+    }
+    if (built)
+        Barrier(rs.commandBuffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT,
+            VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, VK_ACCESS_MEMORY_READ_BIT);
+    static int logs;
+    if (built && logs++ < 10) Log(false, "Micromap: built %d array(s)", built);
+}
+
 struct PendingBlas
 {
     const MeshDesc* mesh;
     uint64_t key;
     UnityVulkanBuffer vertices, indices;
+    std::vector<UnityVulkanBuffer> ommIndices; // per geometry; empty buffer when it has no micromap
+    size_t index;
 };
 struct PendingTable
 {
@@ -697,20 +818,44 @@ void BuildScene()
     // Unity resource access first: each Access call invalidates the recording state.
     std::vector<uint64_t> keys(scene.meshes.size());
     std::vector<PendingBlas> pending;
+    // Micromaps per mesh and geometry; a built one is part of the BLAS key, so attaching or detaching one rebuilds the BLAS.
+    std::vector<std::vector<OmmAttachment>> omm(scene.meshes.size());
     for (size_t i = 0; i < scene.meshes.size(); i++)
     {
         const MeshDesc& m = scene.meshes[i];
         keys[i] = MeshKey(scene, m);
+        if (g_Omm)
+        {
+            std::lock_guard lock(g_OmmLock);
+            omm[i].resize(m.geometryCount);
+            for (uint32_t g = 0; g < m.geometryCount && !g_OmmAttached.empty(); g++)
+            {
+                const GeometryDesc& gd = scene.geometries[m.firstGeometry + g];
+                auto it = g_OmmAttached.find({(uint64_t)m.indexBuffer + (uint64_t)gd.indexStart * (m.index32 ? 4 : 2), gd.indexCount});
+                if (it == g_OmmAttached.end() || !it->second.array->built || it->second.array->failed || gd.opaque) continue;
+                omm[i][g] = it->second;
+                keys[i] = Mix(keys[i], (uint64_t)it->second.array.get());
+            }
+        }
         if (g_Blas.count(keys[i])) continue;
         bool queued = false;
         for (auto& p : pending) queued = queued || p.key == keys[i];
         if (queued) continue;
         PendingBlas p{&m, keys[i]};
+        p.index = i;
         if (!g_Vk->AccessBuffer(m.vertexBuffer, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, VK_ACCESS_SHADER_READ_BIT,
                 kUnityVulkanResourceAccess_PipelineBarrier, &p.vertices) ||
             !g_Vk->AccessBuffer(m.indexBuffer, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, VK_ACCESS_SHADER_READ_BIT,
                 kUnityVulkanResourceAccess_PipelineBarrier, &p.indices))
         { Log(true, "AccessBuffer failed for mesh %zu", i); continue; }
+        bool ok = true;
+        p.ommIndices.resize(m.geometryCount);
+        for (uint32_t g = 0; g < omm[i].size() && ok; g++)
+            if (omm[i][g].array)
+                ok = g_Vk->AccessBuffer(omm[i][g].indices, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, VK_ACCESS_SHADER_READ_BIT,
+                    kUnityVulkanResourceAccess_PipelineBarrier, &p.ommIndices[g]);
+        if (!ok) { Log(true, "AccessBuffer failed for the micromap indices of mesh %zu", i); continue; }
+        p.key = keys[i];
         pending.push_back(p);
     }
     std::vector<PendingTable> table;
@@ -772,7 +917,9 @@ void BuildScene()
         std::vector<VkAccelerationStructureBuildRangeInfoKHR> ranges;
         std::vector<uint32_t> counts;
         VkDeviceAddress vertices = AddressOf(p.vertices.buffer) + m.positionOffset, indices = AddressOf(p.indices.buffer);
-        uint32_t indexSize = m.index32 ? 4 : 2, total = 0;
+        uint32_t indexSize = m.index32 ? 4 : 2, total = 0, micromaps = 0;
+        std::vector<VkAccelerationStructureTrianglesOpacityMicromapEXT> ommGeometry(m.geometryCount);
+        std::vector<VkMicromapUsageEXT> ommUsage(m.geometryCount);
         for (uint32_t g = 0; g < m.geometryCount; g++)
         {
             const GeometryDesc& gd = scene.geometries[m.firstGeometry + g];
@@ -787,6 +934,22 @@ void BuildScene()
             t.maxVertex = m.vertexCount - 1;
             t.indexType = m.index32 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16;
             t.indexData.deviceAddress = indices;
+            if (g < omm[p.index].size() && omm[p.index][g].array)
+            {
+                const MicromapArray& a = *omm[p.index][g].array;
+                ommUsage[g] = {a.count, a.level, a.format};
+                auto& o = ommGeometry[g];
+                o.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_TRIANGLES_OPACITY_MICROMAP_EXT;
+                o.indexType = VK_INDEX_TYPE_UINT32;
+                o.indexBuffer.deviceAddress = AddressOf(p.ommIndices[g].buffer);
+                o.indexStride = 4;
+                o.baseTriangle = 0;
+                o.usageCountsCount = 1;
+                o.pUsageCounts = &ommUsage[g];
+                o.micromap = a.handle;
+                t.pNext = &o;
+                micromaps++;
+            }
             geometries.push_back(geo);
             ranges.push_back({gd.indexCount / 3, gd.indexStart * indexSize, gd.baseVertex, 0});
             counts.push_back(gd.indexCount / 3);
@@ -810,7 +973,8 @@ void BuildScene()
         const VkAccelerationStructureBuildRangeInfoKHR* rangePointer = ranges.data();
         vkCmdBuildAccelerationStructuresKHR(cmd, 1, &b, &rangePointer);
         g_Blas[p.key] = blas;
-        Log(false, "Built BLAS: %u geometries, %u triangles (%llu bytes)", m.geometryCount, total, (unsigned long long)size.accelerationStructureSize);
+        Log(false, "Built BLAS: %u geometries (%u with micromaps), %u triangles (%llu bytes)", m.geometryCount, micromaps, total,
+            (unsigned long long)size.accelerationStructureSize);
     }
     if (!pending.empty())
         Barrier(cmd, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
@@ -913,7 +1077,7 @@ std::unordered_map<VkDescriptorSetLayout, std::vector<VkDescriptorSetLayoutBindi
 // next dispatch with a matching carrier bound takes. A CommandBuffer runs in order on the render thread, so that is the carrier's.
 // Armed programs, oldest first. Unity records passes in parallel (graphics jobs), so arms and dispatches interleave across command
 // buffers; a dispatch consumes the oldest arm whose carrier it binds.
-struct Armed { std::shared_ptr<Program> program; uint32_t width, height; };
+struct Armed { std::shared_ptr<Program> program; uint32_t width, height; uint64_t frame; };
 std::vector<Armed> g_Armed;
 std::unordered_map<VkCommandBuffer, VkPipeline> g_Bound;
 // Descriptor sets Unity bound at the compute bind point, per command buffer, to bind again at the ray tracing bind point.
@@ -1171,6 +1335,7 @@ bool BuildRayTracing(Program& program, const Spirv& carrier, const Spirv& raygen
         ci.groupCount = (uint32_t)groups.size();
         ci.pGroups = groups.data();
         ci.maxPipelineRayRecursionDepth = 1;
+        if (g_Omm) ci.flags |= VK_PIPELINE_CREATE_RAY_TRACING_OPACITY_MICROMAP_BIT_EXT;
         ci.layout = swap.layout;
         auto start = std::chrono::steady_clock::now();
         r = vkCreateRayTracingPipelinesKHR(g_Device, VK_NULL_HANDLE, PipelineCache(), 1, &ci, nullptr, &swap.pipeline);
@@ -1244,8 +1409,8 @@ bool BuildSwap(Program& program, VkPipeline carrier, Swap& swap)
     VkComputePipelineCreateInfo cp{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
     cp.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, module, program.entry.c_str()};
     cp.layout = swap.layout;
-    VkResult r = vkCreateComputePipelines(g_Device, PipelineCache(), 1, &cp, nullptr, &swap.pipeline);
-    if (r == VK_SUCCESS) SavePipelineCache();
+    // Not through the pipeline cache: compute swaps build fast, and a swap built from it once ran the previous program's code (unconfirmed).
+    VkResult r = vkCreateComputePipelines(g_Device, VK_NULL_HANDLE, 1, &cp, nullptr, &swap.pipeline);
     if (r != VK_SUCCESS) { Fail(program, "Swap pipeline creation failed (%d)", r); return false; }
     Log(false, "Swap pipeline ready for carrier %p (plugin sets %u and %u)", (void*)carrier, swap.extraSet, swap.extraSet + 1);
     return true;
@@ -1313,12 +1478,16 @@ void UNITY_INTERFACE_API OnArm(int, void* data)
     g_Vk->CommandRecordingState(&rs, kUnityVulkanGraphicsQueueAccess_DontCare);
     if (g_Counters[0]++ < 3) Log(false, "Arm: program on command buffer %p (level %d, subpass %d)", (void*)rs.commandBuffer, rs.commandBufferLevel, rs.subPassIndex);
     std::lock_guard lock(g_Track);
+    // An arm whose dispatch never came (Unity skipped it, or the domain reloaded) must not run on a later dispatch of a matching carrier.
+    size_t before = g_Armed.size();
+    g_Armed.erase(std::remove_if(g_Armed.begin(), g_Armed.end(), [&](const Armed& a) { return a.frame + 2 < rs.currentFrameNumber; }), g_Armed.end());
+    if (g_Armed.size() != before && g_MismatchLogs++ < 5) Log(false, "Arm: dropped %zu arm(s) never consumed", before - g_Armed.size());
     if (g_Armed.size() >= 64)
     {
         if (g_MismatchLogs++ < 5) Log(false, "Arm: 64 arms were never consumed; dropping the oldest");
         g_Armed.erase(g_Armed.begin());
     }
-    g_Armed.push_back({program, (uint32_t)((reinterpret_cast<uintptr_t>(data) >> 24) & 0xFFFFFF), (uint32_t)(reinterpret_cast<uintptr_t>(data) & 0xFFFFFF)});
+    g_Armed.push_back({program, (uint32_t)((reinterpret_cast<uintptr_t>(data) >> 24) & 0xFFFFFF), (uint32_t)(reinterpret_cast<uintptr_t>(data) & 0xFFFFFF), rs.currentFrameNumber});
     g_ArmedCount = (int)g_Armed.size();
 }
 
@@ -1511,13 +1680,18 @@ void UNITY_INTERFACE_API OnDeviceEvent(UnityGfxDeviceEventType type)
         RT_PIPELINE_FUNCTIONS(LOAD)
         if (missing) { g_RtPipeline = false; missing = false; }
     }
+    if (g_Omm)
+    {
+        OMM_FUNCTIONS(LOAD)
+        if (missing) { g_Omm = false; missing = false; }
+    }
     ((PFN_vkGetPhysicalDeviceMemoryProperties)realGIPA(g_Instance, "vkGetPhysicalDeviceMemoryProperties"))(g_Phys, &g_MemoryProps);
     VkPhysicalDeviceAccelerationStructurePropertiesKHR asProps{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR};
     g_RtProps.pNext = &asProps;
     VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &g_RtProps};
     ((PFN_vkGetPhysicalDeviceProperties2)realGIPA(g_Instance, "vkGetPhysicalDeviceProperties2"))(g_Phys, &props);
     g_ScratchAlignment = asProps.minAccelerationStructureScratchOffsetAlignment ? asProps.minAccelerationStructureScratchOffsetAlignment : 256;
-    g_BuildEventId = g_Gfx->ReserveEventIDRange(4);
+    g_BuildEventId = g_Gfx->ReserveEventIDRange(5);
     g_ArmEventId = g_BuildEventId + 1;
     UnityVulkanPluginEventConfig config{kUnityVulkanRenderPass_EnsureOutside, kUnityVulkanGraphicsQueueAccess_DontCare,
         kUnityVulkanEventConfigFlag_EnsurePreviousFrameSubmission | kUnityVulkanEventConfigFlag_ModifiesCommandBuffersState};
@@ -1529,6 +1703,7 @@ void UNITY_INTERFACE_API OnDeviceEvent(UnityGfxDeviceEventType type)
     g_Vk->ConfigureEvent(g_ArmEventId, &arm);
     g_Vk->ConfigureEvent(g_BuildEventId + 2, &config); // NRD
     g_Vk->ConfigureEvent(g_BuildEventId + 3, &config); // DLSS RR
+    g_Vk->ConfigureEvent(g_BuildEventId + 4, &config); // opacity micromaps
 
     g_Context.unity = g_Vk;
     g_Context.instance = g_Instance;
@@ -1541,7 +1716,7 @@ void UNITY_INTERFACE_API OnDeviceEvent(UnityGfxDeviceEventType type)
     g_Context.deviceExtensions.clear();
     for (auto& e : g_DeviceExtensionNames) g_Context.deviceExtensions.push_back(e.c_str());
     g_Status |= S_DeviceReady;
-    Log(false, "Ray query device ready on %s (events %d..%d)", props.properties.deviceName, g_BuildEventId, g_BuildEventId + 3);
+    Log(false, "Ray query device ready on %s (events %d..%d)", props.properties.deviceName, g_BuildEventId, g_BuildEventId + 4);
     vrt::RrInit(realGIPA, realGDPA);
 }
 }
@@ -1604,6 +1779,52 @@ UNITY_INTERFACE_EXPORT int VRT_GetArmEventId() { return g_ArmEventId; }
 UNITY_INTERFACE_EXPORT int VRT_GetDenoiseEventId() { return g_BuildEventId + 2; }
 UNITY_INTERFACE_EXPORT int VRT_GetRrEventId() { return g_BuildEventId + 3; }
 UNITY_INTERFACE_EXPORT UnityRenderingEventAndData VRT_GetArmCallback() { return OnArm; }
+
+UNITY_INTERFACE_EXPORT bool VRT_OmmSupported() { return g_Omm; }
+UNITY_INTERFACE_EXPORT int VRT_GetOmmEventId() { return g_BuildEventId + 4; }
+UNITY_INTERFACE_EXPORT UnityRenderingEventAndData VRT_GetOmmCallback() { return OnOmm; }
+
+// data: 4-state micromap bits; descs: one VkMicromapTriangleEXT per triangle. Both Unity buffers (GetNativeBufferPtr), read when the OMM
+// event runs, so they must live until then.
+UNITY_INTERFACE_EXPORT uint64_t VRT_OmmCreateArray(void* data, void* descs, uint32_t count, uint32_t level, uint32_t format)
+{
+    if (!g_Omm || !data || !descs || !count) return 0;
+    auto a = std::make_shared<MicromapArray>();
+    a->data = data;
+    a->descs = descs;
+    a->count = count;
+    a->level = level;
+    a->format = format;
+    std::lock_guard lock(g_OmmLock);
+    uint64_t id = g_NextMicromap++;
+    g_Micromaps[id] = a;
+    g_OmmPending.push_back(a);
+    return id;
+}
+
+UNITY_INTERFACE_EXPORT void VRT_OmmReleaseArray(uint64_t id)
+{
+    std::lock_guard lock(g_OmmLock);
+    auto it = g_Micromaps.find(id);
+    if (it == g_Micromaps.end()) return;
+    g_OmmReleased.push_back(it->second);
+    g_Micromaps.erase(it);
+}
+
+// indexKey: the index buffer's GetNativeIndexBufferPtr plus the byte offset of the range's first index. indices: one uint per triangle,
+// the triangle's micromap (or a special index).
+UNITY_INTERFACE_EXPORT void VRT_OmmAttach(uint64_t indexKey, uint32_t indexCount, uint64_t id, void* indices)
+{
+    std::lock_guard lock(g_OmmLock);
+    auto it = g_Micromaps.find(id);
+    if (it != g_Micromaps.end()) g_OmmAttached[{indexKey, indexCount}] = {it->second, indices};
+}
+
+UNITY_INTERFACE_EXPORT void VRT_OmmDetach(uint64_t indexKey, uint32_t indexCount)
+{
+    std::lock_guard lock(g_OmmLock);
+    g_OmmAttached.erase({indexKey, indexCount});
+}
 
 // Where built pipelines are kept between runs. Empty turns the disk cache off.
 UNITY_INTERFACE_EXPORT void VRT_SetPipelineCachePath(const char* path)

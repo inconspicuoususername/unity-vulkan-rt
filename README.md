@@ -15,6 +15,8 @@ For NRD, `VulkanRT.Nrd.NrdDenoiser` runs NVIDIA's NRD (REBLUR, RELAX, SIGMA, REF
 For DLRR, `VulkanRT.Dlss.RayReconstruction` denoises and upscales a path traced frame through NGX on Unity's
 command buffer.
 
+The plugin also supports opacity micromaps, through `VulkanRT.VulkanRTOpacityMicromaps`. It builds VK_EXT_opacity_micromap arrays from baked data and attaches them to an index range, so BLASes over that range skip any-hit where coverage is known.
+
 ## Layout
 
 - `Native/`: the plugin (C++20, CMake). `Native/build.sh` builds it and copies a stripped `.so` into the package. NRI and NRD are fetched as dependencies. Building needs CMake 3.24+, Ninja, a C++20 compiler, the Vulkan headers and DXC for NRD's shaders, and the [DLSS SDK](https://github.com/NVIDIA/DLSS) in `DLSS_SDK` for DLSS RR.
@@ -34,5 +36,6 @@ Add the package using Unity's package manager. The editor has to restart the fir
 
 ## TODO
 
-- Programs and NRD frame data slots are never freed
+- Programs and the NRD and Ray Reconstruction frame data slots are never freed
 - One scene (TLAS) for the whole process
+- Plugin events and Unity's own dispatches aren't ordered within a frame (they can land in different command buffers), so data a dispatch writes should be handed to a plugin event in a later frame. An armed program that isn't dispatched within two frames is dropped.
