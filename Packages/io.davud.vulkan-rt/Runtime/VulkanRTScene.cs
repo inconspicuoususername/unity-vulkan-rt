@@ -37,7 +37,7 @@ namespace VulkanRT
         private static readonly List<MeshDesc> s_Meshes = new();
         private static readonly List<GeometryDesc> s_Geometries = new();
         private static readonly List<InstanceDesc> s_Instances = new();
-        private static readonly Dictionary<(Mesh, ulong), int> s_MeshIndices = new();
+        private static readonly Dictionary<(Mesh, int, int, ulong), int> s_MeshIndices = new();
 
         // Starts a new scene description. BLASes persist in the plugin across scenes, keyed by buffers and sub-mesh ranges.
         public static void Clear()
@@ -50,12 +50,20 @@ namespace VulkanRT
 
         // Adds a mesh with one geometry per sub-mesh, or returns the index it already has. Bit s of opaqueSubMeshes marks sub-mesh s
         // opaque (no any-hit). Returns -1 for meshes the plugin can't use: positions must be Float32, and the buffers must exist.
-        public static int AddMesh(Mesh mesh, ulong opaqueSubMeshes = ~0ul)
+        public static int AddMesh(Mesh mesh, ulong opaqueSubMeshes = ~0ul) => AddMesh(mesh, 0, mesh.subMeshCount, opaqueSubMeshes);
+
+        // Only sub-meshes firstSubMesh .. firstSubMesh + subMeshCount - 1, as geometries 0..subMeshCount - 1; bit s of opaqueSubMeshes
+        // is geometry s. For a statically batched renderer: its range of the combined mesh (MeshRenderer.subMeshStartIndex).
+        public static int AddMesh(Mesh mesh, int firstSubMesh, int subMeshCount, ulong opaqueSubMeshes = ~0ul)
         {
-            if (s_MeshIndices.TryGetValue((mesh, opaqueSubMeshes), out int index))
+            subMeshCount = Mathf.Min(subMeshCount, mesh.subMeshCount - firstSubMesh);
+            if (firstSubMesh < 0 || subMeshCount <= 0)
+                return -1;
+            var key = (mesh, firstSubMesh, subMeshCount, opaqueSubMeshes);
+            if (s_MeshIndices.TryGetValue(key, out int index))
                 return index;
-            index = Describe(mesh, opaqueSubMeshes);
-            s_MeshIndices.Add((mesh, opaqueSubMeshes), index);
+            index = Describe(mesh, firstSubMesh, subMeshCount, opaqueSubMeshes);
+            s_MeshIndices.Add(key, index);
             return index;
         }
 
@@ -91,7 +99,7 @@ namespace VulkanRT
             cmd.IssuePluginEventAndData(VRT_GetBuildCallback(), VRT_GetBuildEventId(), IntPtr.Zero);
         }
 
-        private static int Describe(Mesh mesh, ulong opaque)
+        private static int Describe(Mesh mesh, int firstSubMesh, int subMeshCount, ulong opaque)
         {
             if (!mesh.HasVertexAttribute(VertexAttribute.Position) || mesh.GetVertexAttributeFormat(VertexAttribute.Position) != VertexAttributeFormat.Float32)
                 return -1;
@@ -103,11 +111,11 @@ namespace VulkanRT
             {
                 VertexBuffer = vertices, IndexBuffer = indices, VertexCount = (uint)mesh.vertexCount,
                 Stride = (uint)mesh.GetVertexBufferStride(stream), PositionOffset = (uint)mesh.GetVertexAttributeOffset(VertexAttribute.Position),
-                Index32 = mesh.indexFormat == IndexFormat.UInt32 ? 1u : 0u, FirstGeometry = (uint)s_Geometries.Count, GeometryCount = (uint)mesh.subMeshCount
+                Index32 = mesh.indexFormat == IndexFormat.UInt32 ? 1u : 0u, FirstGeometry = (uint)s_Geometries.Count, GeometryCount = (uint)subMeshCount
             };
-            for (int s = 0; s < mesh.subMeshCount; s++)
+            for (int s = 0; s < subMeshCount; s++)
             {
-                SubMeshDescriptor sub = mesh.GetSubMesh(s);
+                SubMeshDescriptor sub = mesh.GetSubMesh(firstSubMesh + s);
                 s_Geometries.Add(new GeometryDesc
                 {
                     IndexStart = (uint)sub.indexStart, IndexCount = sub.topology == MeshTopology.Triangles ? (uint)sub.indexCount : 0u,
