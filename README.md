@@ -1,6 +1,6 @@
 # Unity Vulkan RT
 
-Native rendering plugin for Unity that allows hardware raytracing on Unity's VK renderer, as Unity has no ray tracing on Vulkan.
+Native rendering plugin for Unity that allows hardware raytracing on Unity's VK renderer, as Unity has no ray tracing on Vulkan. Also includes NVIDIA NRD and DLSS Ray Reconstruction.
 
 ## What it does
 
@@ -12,9 +12,12 @@ Since we can't directly use any Unity-provided acceleration structures, `VulkanR
 
 For NRD, `VulkanRT.Nrd.NrdDenoiser` runs NVIDIA's NRD (REBLUR, RELAX, SIGMA, REFERENCE) on Unity's command buffer through NRI's Vulkan wrapper and NRD's own integration layer.
 
+For DLRR, `VulkanRT.Dlss.RayReconstruction` denoises and upscales a path traced frame through NGX on Unity's
+command buffer.
+
 ## Layout
 
-- `Native/`: the plugin (C++20, CMake). `Native/build.sh` builds it and copies a stripped `.so` into the package. NRI and NRD are fetched as dependencies. Building needs CMake 3.24+, Ninja, a C++20 compiler, the Vulkan headers and DXC for NRD's shaders.
+- `Native/`: the plugin (C++20, CMake). `Native/build.sh` builds it and copies a stripped `.so` into the package. NRI and NRD are fetched as dependencies. Building needs CMake 3.24+, Ninja, a C++20 compiler, the Vulkan headers and DXC for NRD's shaders, and the [DLSS SDK](https://github.com/NVIDIA/DLSS) in `DLSS_SDK` for DLSS RR.
 - `Packages/io.davud.vulkan-rt/`: the UPM package (C# API and the prebuilt plugin).
 
 ## Using it
@@ -26,7 +29,7 @@ Add the package using Unity's package manager. The editor has to restart the fir
 ## Third-party
 
 - Uses the same approach as [this project](https://github.com/Kuan-Mi/UnityDLSSNR/) for hooking shaders
-- NVIDIA NRD and NRI, under the NVIDIA RTX SDKs license are linked into the plugin
+- NVIDIA NRD, NRI, NGX SDK (DLSS), under the NVIDIA RTX SDKs license are linked into the plugin
 - Unity's native plugin headers, under the Unity Companion License
 
 ## TODO

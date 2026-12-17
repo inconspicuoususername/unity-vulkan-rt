@@ -3,3 +3,4 @@ Native/build-*.log
 Native/compile_commands.json
 .vscode/
 .idea/
+Packages/io.davud.vulkan-rt/Plugins/x86_64/libnvidia-ngx-dlssd.so.*

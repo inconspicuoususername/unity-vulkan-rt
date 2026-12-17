@@ -35,10 +35,16 @@ FetchContent_Declare(nrd
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
 FetchContent_MakeAvailable(nrd)
 
-add_library(GfxPluginVulkanRT SHARED src/plugin.cpp src/nrd.cpp)
+# DLSS SDK (https://github.com/NVIDIA/DLSS) for Ray Reconstruction: NGX's static loader links in, the RR snippet ships next to the plugin.
+set(DLSS_SDK "$ENV{DLSS_SDK}" CACHE PATH "DLSS SDK root")
+if(NOT EXISTS "${DLSS_SDK}/include/nvsdk_ngx_vk.h")
+    message(FATAL_ERROR "Set DLSS_SDK to the DLSS SDK root (the folder with include/ and lib/)")
+endif()
+
+add_library(GfxPluginVulkanRT SHARED src/plugin.cpp src/nrd.cpp src/rr.cpp)
 set_target_properties(GfxPluginVulkanRT PROPERTIES PREFIX "")
-target_include_directories(GfxPluginVulkanRT PRIVATE UnityPluginAPI)
-target_link_libraries(GfxPluginVulkanRT PRIVATE NRI NRD NRDIntegration)
+target_include_directories(GfxPluginVulkanRT PRIVATE UnityPluginAPI ${DLSS_SDK}/include)
+target_link_libraries(GfxPluginVulkanRT PRIVATE NRI NRD NRDIntegration ${DLSS_SDK}/lib/Linux_x86_64/libnvsdk_ngx.a dl)
 target_compile_options(GfxPluginVulkanRT PRIVATE -Wall -Wno-missing-field-initializers)
 # Static libstdc++ must stay private, or the editor binds its own C++ runtime calls to this copy and crashes on exit.
 target_link_options(GfxPluginVulkanRT PRIVATE -static-libstdc++ -static-libgcc -Wl,--exclude-libs,ALL -Wl,--version-script=${CMAKE_SOURCE_DIR}/exports.map)

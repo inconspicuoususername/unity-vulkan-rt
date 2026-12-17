@@ -9,4 +9,7 @@ mkdir -p "$out"
 # Rename into place: overwriting the file a running editor has mapped crashes it with SIGBUS.
 strip --strip-debug -o "$out/.GfxPluginVulkanRT.so.tmp" build/GfxPluginVulkanRT.so
 mv -f "$out/.GfxPluginVulkanRT.so.tmp" "$out/GfxPluginVulkanRT.so"
+# The RR snippet NGX loads from the plugin's folder. Its extension isn't .so, so Unity leaves it alone.
+dlss="${DLSS_SDK:-$(sed -n 's/^DLSS_SDK:PATH=//p' build/CMakeCache.txt)}"
+for f in "$dlss"/lib/Linux_x86_64/rel/libnvidia-ngx-dlssd.so.*; do cp -f "$f" "$out/"; done
 echo "Copied to $out"

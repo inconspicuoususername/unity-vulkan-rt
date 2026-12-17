@@ -84,6 +84,26 @@ VKAPI_ATTR VkResult VKAPI_CALL HookCreateInstance(const VkInstanceCreateInfo* ci
     uint32_t requested = app.apiVersion;
     if (app.apiVersion < VK_API_VERSION_1_2) app.apiVersion = VK_API_VERSION_1_2;
     c.pApplicationInfo = &app;
+    // DLSS Ray Reconstruction's instance extensions, where the loader has them.
+    std::vector<std::string> ngx = vrt::RrInstanceExtensions();
+    std::vector<const char*> extensions(ci->ppEnabledExtensionNames, ci->ppEnabledExtensionNames + ci->enabledExtensionCount);
+    if (!ngx.empty())
+    {
+        auto enumerate = (PFN_vkEnumerateInstanceExtensionProperties)realGIPA(nullptr, "vkEnumerateInstanceExtensionProperties");
+        uint32_t count = 0;
+        enumerate(nullptr, &count, nullptr);
+        std::vector<VkExtensionProperties> available(count);
+        enumerate(nullptr, &count, available.data());
+        for (const std::string& e : ngx)
+        {
+            bool have = false, supported = false;
+            for (const char* x : extensions) have = have || e == x;
+            for (auto& x : available) supported = supported || e == x.extensionName;
+            if (!have && supported) extensions.push_back(e.c_str());
+        }
+        c.enabledExtensionCount = (uint32_t)extensions.size();
+        c.ppEnabledExtensionNames = extensions.data();
+    }
     VkResult r = realCreateInstance(&c, alloc, out);
     Log(false, "vkCreateInstance: Unity asked for %u.%u, using %u.%u -> %d", VK_API_VERSION_MAJOR(requested), VK_API_VERSION_MINOR(requested),
         VK_API_VERSION_MAJOR(app.apiVersion), VK_API_VERSION_MINOR(app.apiVersion), r);
@@ -91,7 +111,7 @@ VKAPI_ATTR VkResult VKAPI_CALL HookCreateInstance(const VkInstanceCreateInfo* ci
     {
         g_Instance = *out;
         g_ApiVersion = app.apiVersion;
-        g_InstanceExtensionNames.assign(ci->ppEnabledExtensionNames, ci->ppEnabledExtensionNames + ci->enabledExtensionCount);
+        g_InstanceExtensionNames.assign(c.ppEnabledExtensionNames, c.ppEnabledExtensionNames + c.enabledExtensionCount);
         g_Status |= S_InstanceHooked;
     }
     return r;
@@ -180,6 +200,17 @@ VKAPI_ATTR VkResult VKAPI_CALL HookCreateDevice(VkPhysicalDevice pd, const VkDev
         enable(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
     }
     else Log(false, "No synchronization2, dynamic rendering or extended dynamic state: NRD is unavailable");
+    // DLSS Ray Reconstruction. Its list can name VK_EXT_buffer_device_address, which must not be enabled next to the core feature.
+    static std::vector<std::string> ngx;
+    ngx = vrt::RrDeviceExtensions(g_Instance, pd);
+    std::string ngxList;
+    for (const std::string& e : ngx)
+    {
+        if (e == VK_EXT_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME) continue;
+        if (supported(e.c_str())) { enable(e.c_str()); (ngxList += e) += ' '; }
+        else Log(false, "DLSS RR wants %s, which the device lacks", e.c_str());
+    }
+    Log(false, "DLSS RR device extensions: %s", ngxList.c_str());
     c.enabledExtensionCount = (uint32_t)g_DeviceExtensions.size();
     c.ppEnabledExtensionNames = g_DeviceExtensions.data();
 
@@ -1405,6 +1436,7 @@ vrt::Context g_Context;
 
 void UNITY_INTERFACE_API OnDeviceEvent(UnityGfxDeviceEventType type)
 {
+    if (type == kUnityGfxDeviceEventShutdown) { vrt::RrShutdown(); return; }
     if (type != kUnityGfxDeviceEventInitialize) return;
     UnityGfxRenderer renderer = g_Gfx->GetRenderer();
     Log(false, "Graphics device initialized: renderer %d, status 0x%x", renderer, g_Status);
@@ -1429,7 +1461,7 @@ void UNITY_INTERFACE_API OnDeviceEvent(UnityGfxDeviceEventType type)
     VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &g_RtProps};
     ((PFN_vkGetPhysicalDeviceProperties2)realGIPA(g_Instance, "vkGetPhysicalDeviceProperties2"))(g_Phys, &props);
     g_ScratchAlignment = asProps.minAccelerationStructureScratchOffsetAlignment ? asProps.minAccelerationStructureScratchOffsetAlignment : 256;
-    g_BuildEventId = g_Gfx->ReserveEventIDRange(3);
+    g_BuildEventId = g_Gfx->ReserveEventIDRange(4);
     g_ArmEventId = g_BuildEventId + 1;
     UnityVulkanPluginEventConfig config{kUnityVulkanRenderPass_EnsureOutside, kUnityVulkanGraphicsQueueAccess_DontCare,
         kUnityVulkanEventConfigFlag_EnsurePreviousFrameSubmission | kUnityVulkanEventConfigFlag_ModifiesCommandBuffersState};
@@ -1440,6 +1472,7 @@ void UNITY_INTERFACE_API OnDeviceEvent(UnityGfxDeviceEventType type)
         kUnityVulkanEventConfigFlag_ModifiesCommandBuffersState};
     g_Vk->ConfigureEvent(g_ArmEventId, &arm);
     g_Vk->ConfigureEvent(g_BuildEventId + 2, &config); // NRD
+    g_Vk->ConfigureEvent(g_BuildEventId + 3, &config); // DLSS RR
 
     g_Context.unity = g_Vk;
     g_Context.instance = g_Instance;
@@ -1452,7 +1485,8 @@ void UNITY_INTERFACE_API OnDeviceEvent(UnityGfxDeviceEventType type)
     g_Context.deviceExtensions.clear();
     for (auto& e : g_DeviceExtensionNames) g_Context.deviceExtensions.push_back(e.c_str());
     g_Status |= S_DeviceReady;
-    Log(false, "Ray query device ready on %s (events %d..%d)", props.properties.deviceName, g_BuildEventId, g_BuildEventId + 2);
+    Log(false, "Ray query device ready on %s (events %d..%d)", props.properties.deviceName, g_BuildEventId, g_BuildEventId + 3);
+    vrt::RrInit(realGIPA, realGDPA);
 }
 }
 
@@ -1512,6 +1546,7 @@ UNITY_INTERFACE_EXPORT int VRT_GetBuildEventId() { return g_BuildEventId; }
 UNITY_INTERFACE_EXPORT UnityRenderingEventAndData VRT_GetBuildCallback() { return OnBuild; }
 UNITY_INTERFACE_EXPORT int VRT_GetArmEventId() { return g_ArmEventId; }
 UNITY_INTERFACE_EXPORT int VRT_GetDenoiseEventId() { return g_BuildEventId + 2; }
+UNITY_INTERFACE_EXPORT int VRT_GetRrEventId() { return g_BuildEventId + 3; }
 UNITY_INTERFACE_EXPORT UnityRenderingEventAndData VRT_GetArmCallback() { return OnArm; }
 
 UNITY_INTERFACE_EXPORT uintptr_t VRT_CreateProgram(const uint32_t* code, int bytes, const char* entry, const char* const* bindingNames)

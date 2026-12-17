@@ -6,6 +6,7 @@
 #include "IUnityGraphics.h"
 #include "IUnityGraphicsVulkan.h"
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace vrt
@@ -25,4 +26,10 @@ const Context* GetContext();
 
 // To Logs/VulkanRT.log and Unity's console.
 void Message(bool error, const char* text);
+
+// DLSS Ray Reconstruction (rr.cpp): the extensions NGX needs, asked for before Unity's instance and device exist.
+std::vector<std::string> RrInstanceExtensions();
+std::vector<std::string> RrDeviceExtensions(VkInstance instance, VkPhysicalDevice physicalDevice);
+void RrInit(PFN_vkGetInstanceProcAddr gipa, PFN_vkGetDeviceProcAddr gdpa);
+void RrShutdown();
 }
