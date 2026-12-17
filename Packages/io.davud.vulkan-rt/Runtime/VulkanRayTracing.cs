@@ -20,6 +20,7 @@ namespace VulkanRT
         [DllImport(Plugin)] private static extern void VRT_TableSetTexture(int slot, IntPtr texture);
         [DllImport(Plugin)] private static extern void VRT_TableSetBuffer(int slot, IntPtr buffer, uint size);
         [DllImport(Plugin)] private static extern void VRT_TableClear(int slot);
+        [DllImport(Plugin)] private static extern void VRT_SetPipelineCachePath(string path);
 
         private static bool? s_Available;
 
@@ -34,6 +35,24 @@ namespace VulkanRT
             {
                 try { return Marshal.PtrToStringAnsi(VRT_GetError()) ?? ""; }
                 catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException) { return "plugin not loaded"; }
+            }
+        }
+
+        // Built pipelines are kept on disk, so the editor doesn't rebuild them after every domain reload: in Library/ in the editor, in
+        // persistentDataPath in players.
+        private static void SetPipelineCachePath()
+        {
+            try
+            {
+                string path = Application.isEditor
+                    ? System.IO.Path.GetFullPath("Library/VulkanRT/PipelineCache.bin")
+                    : System.IO.Path.Combine(Application.persistentDataPath, "VulkanRT-PipelineCache.bin");
+                System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(path));
+                VRT_SetPipelineCachePath(path);
+            }
+            catch (Exception e) when (e is System.IO.IOException or UnauthorizedAccessException)
+            {
+                Debug.LogWarning($"VulkanRT: no pipeline cache on disk ({e.Message}).");
             }
         }
 
@@ -52,6 +71,7 @@ namespace VulkanRT
                     Debug.LogError($"VulkanRT: the native plugin's scene structs (0x{VRT_GetSceneDescSizes():X}) don't match the C# ones (0x{expected:X}).");
                     return false;
                 }
+                SetPipelineCachePath();
                 return true;
             }
             catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException)

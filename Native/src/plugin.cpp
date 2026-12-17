@@ -401,12 +401,66 @@ PFN_vkGetInstanceProcAddr UNITY_INTERFACE_API InitCallback(PFN_vkGetInstanceProc
     X(vkCreateDescriptorPool) X(vkAllocateDescriptorSets) X(vkUpdateDescriptorSets) X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets) \
     X(vkCmdPushConstants) X(vkCmdDispatch) X(vkCmdPipelineBarrier) X(vkCreateAccelerationStructureKHR) \
     X(vkGetAccelerationStructureBuildSizesKHR) X(vkCmdBuildAccelerationStructuresKHR) X(vkGetAccelerationStructureDeviceAddressKHR) \
-    X(vkDestroyShaderModule)
+    X(vkDestroyShaderModule) X(vkCreatePipelineCache) X(vkGetPipelineCacheData)
 #define RT_PIPELINE_FUNCTIONS(X) X(vkCreateRayTracingPipelinesKHR) X(vkGetRayTracingShaderGroupHandlesKHR) X(vkCmdTraceRaysKHR)
 #define DECLARE(n) PFN_##n n;
 DEVICE_FUNCTIONS(DECLARE)
 RT_PIPELINE_FUNCTIONS(DECLARE)
 VkPhysicalDeviceRayTracingPipelinePropertiesKHR g_RtProps{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR};
+
+// Programs are recreated on every domain reload, and building the path tracer's pipelines takes seconds, so pipelines go through a cache
+// that is kept on disk. Render thread only.
+std::string g_PipelineCachePath;
+VkPipelineCache g_PipelineCache;
+
+VkPipelineCache PipelineCache()
+{
+    if (g_PipelineCache) return g_PipelineCache;
+    std::string path;
+    {
+        std::lock_guard lock(g_LogLock);
+        path = g_PipelineCachePath;
+    }
+    std::vector<char> data;
+    if (FILE* f = path.empty() ? nullptr : fopen(path.c_str(), "rb"))
+    {
+        fseek(f, 0, SEEK_END);
+        data.resize((size_t)std::max(0L, ftell(f)));
+        fseek(f, 0, SEEK_SET);
+        data.resize(fread(data.data(), 1, data.size(), f));
+        fclose(f);
+    }
+    // The driver ignores data from another device or driver version; a corrupt file is dropped and the cache starts empty.
+    VkPipelineCacheCreateInfo ci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, nullptr, 0, data.size(), data.data()};
+    if (vkCreatePipelineCache(g_Device, &ci, nullptr, &g_PipelineCache) != VK_SUCCESS)
+    {
+        ci.initialDataSize = 0;
+        ci.pInitialData = nullptr;
+        vkCreatePipelineCache(g_Device, &ci, nullptr, &g_PipelineCache);
+    }
+    Log(false, "Pipeline cache: %zu bytes from %s", data.size(), path.empty() ? "nowhere" : path.c_str());
+    return g_PipelineCache;
+}
+
+void SavePipelineCache()
+{
+    std::string path;
+    {
+        std::lock_guard lock(g_LogLock);
+        path = g_PipelineCachePath;
+    }
+    size_t size = 0;
+    if (path.empty() || !g_PipelineCache || vkGetPipelineCacheData(g_Device, g_PipelineCache, &size, nullptr) != VK_SUCCESS) return;
+    std::vector<char> data(size);
+    if (vkGetPipelineCacheData(g_Device, g_PipelineCache, &size, data.data()) != VK_SUCCESS) return;
+    std::string tmp = path + ".tmp";
+    FILE* f = fopen(tmp.c_str(), "wb");
+    if (!f) return;
+    bool ok = fwrite(data.data(), 1, size, f) == size;
+    ok = fclose(f) == 0 && ok;
+    if (ok) rename(tmp.c_str(), path.c_str());
+    else remove(tmp.c_str());
+}
 
 VkPhysicalDeviceMemoryProperties g_MemoryProps;
 VkDeviceSize g_ScratchAlignment = 256;
@@ -1119,7 +1173,8 @@ bool BuildRayTracing(Program& program, const Spirv& carrier, const Spirv& raygen
         ci.maxPipelineRayRecursionDepth = 1;
         ci.layout = swap.layout;
         auto start = std::chrono::steady_clock::now();
-        r = vkCreateRayTracingPipelinesKHR(g_Device, VK_NULL_HANDLE, VK_NULL_HANDLE, 1, &ci, nullptr, &swap.pipeline);
+        r = vkCreateRayTracingPipelinesKHR(g_Device, VK_NULL_HANDLE, PipelineCache(), 1, &ci, nullptr, &swap.pipeline);
+        if (r == VK_SUCCESS) SavePipelineCache();
         Log(r != VK_SUCCESS, "vkCreateRayTracingPipelinesKHR (%zu stages) -> %d in %lld ms", stages.size(), r,
             (long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count());
     }
@@ -1189,7 +1244,8 @@ bool BuildSwap(Program& program, VkPipeline carrier, Swap& swap)
     VkComputePipelineCreateInfo cp{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
     cp.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, module, program.entry.c_str()};
     cp.layout = swap.layout;
-    VkResult r = vkCreateComputePipelines(g_Device, VK_NULL_HANDLE, 1, &cp, nullptr, &swap.pipeline);
+    VkResult r = vkCreateComputePipelines(g_Device, PipelineCache(), 1, &cp, nullptr, &swap.pipeline);
+    if (r == VK_SUCCESS) SavePipelineCache();
     if (r != VK_SUCCESS) { Fail(program, "Swap pipeline creation failed (%d)", r); return false; }
     Log(false, "Swap pipeline ready for carrier %p (plugin sets %u and %u)", (void*)carrier, swap.extraSet, swap.extraSet + 1);
     return true;
@@ -1548,6 +1604,13 @@ UNITY_INTERFACE_EXPORT int VRT_GetArmEventId() { return g_ArmEventId; }
 UNITY_INTERFACE_EXPORT int VRT_GetDenoiseEventId() { return g_BuildEventId + 2; }
 UNITY_INTERFACE_EXPORT int VRT_GetRrEventId() { return g_BuildEventId + 3; }
 UNITY_INTERFACE_EXPORT UnityRenderingEventAndData VRT_GetArmCallback() { return OnArm; }
+
+// Where built pipelines are kept between runs. Empty turns the disk cache off.
+UNITY_INTERFACE_EXPORT void VRT_SetPipelineCachePath(const char* path)
+{
+    std::lock_guard lock(g_LogLock);
+    g_PipelineCachePath = path ? path : "";
+}
 
 UNITY_INTERFACE_EXPORT uintptr_t VRT_CreateProgram(const uint32_t* code, int bytes, const char* entry, const char* const* bindingNames)
 {
