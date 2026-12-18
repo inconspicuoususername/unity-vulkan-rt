@@ -24,9 +24,15 @@ The plugin also supports opacity micromaps, through `VulkanRT.VulkanRTOpacityMic
 
 ## Using it
 
-Tested on Linux x86_64, on Unity 6.3 on an RTX 5070 Ti
+Add the package using Unity's package manager:
 
-Add the package using Unity's package manager. The editor has to restart the first time, since the plugin must load before Unity creates the device
+```
+https://github.com/inconspicuoususername/unity-vulkan-rt.git?path=Packages/io.davud.vulkan-rt
+```
+
+The editor has to restart the first time, since the plugin must load before Unity creates the device
+
+Tested on Linux x86_64, on Unity 6.3 on an RTX 5070 Ti
 
 ## Third-party
 
