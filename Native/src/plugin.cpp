@@ -35,8 +35,11 @@ int g_BuildEventId, g_ArmEventId;
 std::string g_Error;
 std::mutex g_LogLock;
 
+bool g_ShouldLog = false;
+
 void Log(bool error, const char* fmt, ...)
 {
+    if (!g_ShouldLog) return;
     char buf[4096];
     va_list a;
     va_start(a, fmt);
@@ -1892,5 +1895,9 @@ UNITY_INTERFACE_EXPORT int VRT_GetProgramError(uintptr_t handle, char* buffer, i
     std::string error = it != g_Programs.end() ? it->second->error : "unknown program";
     snprintf(buffer, size, "%s", error.c_str());
     return (int)error.size();
+}
+
+UNITY_INTERFACE_EXPORT void VRT_SetVerbose(bool verbose) {
+  g_ShouldLog = verbose;
 }
 }

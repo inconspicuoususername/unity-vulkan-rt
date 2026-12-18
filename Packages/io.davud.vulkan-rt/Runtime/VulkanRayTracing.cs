@@ -22,6 +22,8 @@ namespace VulkanRT
         [DllImport(Plugin)] private static extern void VRT_TableClear(int slot);
         [DllImport(Plugin)] private static extern void VRT_TableRetire(int slot);
         [DllImport(Plugin)] private static extern void VRT_SetPipelineCachePath(string path);
+        [DllImport(Plugin)] private static extern void VRT_SetVerbose(bool verbose);
+
 
         private static bool? s_Available;
 
@@ -61,6 +63,10 @@ namespace VulkanRT
         {
             if (SystemInfo.graphicsDeviceType != GraphicsDeviceType.Vulkan)
                 return false;
+
+#if UNITY_EDITOR || DEVELOPMENT_BUILD
+      VRT_SetVerbose(true);
+#endif
             try
             {
                 if ((VRT_GetStatus() & DeviceReady) == 0)
@@ -73,6 +79,7 @@ namespace VulkanRT
                     return false;
                 }
                 SetPipelineCachePath();
+
                 return true;
             }
             catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException)
