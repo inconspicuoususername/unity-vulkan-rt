@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstdarg>
 #include <cstdlib>
+#include <deque>
 #include <map>
 #include <memory>
 #include <cstdio>
@@ -418,9 +419,10 @@ PFN_vkGetInstanceProcAddr UNITY_INTERFACE_API InitCallback(PFN_vkGetInstanceProc
     X(vkCreateDescriptorPool) X(vkAllocateDescriptorSets) X(vkUpdateDescriptorSets) X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets) \
     X(vkCmdPushConstants) X(vkCmdDispatch) X(vkCmdPipelineBarrier) X(vkCreateAccelerationStructureKHR) \
     X(vkGetAccelerationStructureBuildSizesKHR) X(vkCmdBuildAccelerationStructuresKHR) X(vkGetAccelerationStructureDeviceAddressKHR) \
-    X(vkDestroyShaderModule) X(vkCreatePipelineCache) X(vkGetPipelineCacheData)
+    X(vkDestroyShaderModule) X(vkCreatePipelineCache) X(vkGetPipelineCacheData) \
+    X(vkDestroyAccelerationStructureKHR) X(vkFreeMemory)
 #define RT_PIPELINE_FUNCTIONS(X) X(vkCreateRayTracingPipelinesKHR) X(vkGetRayTracingShaderGroupHandlesKHR) X(vkCmdTraceRaysKHR)
-#define OMM_FUNCTIONS(X) X(vkCreateMicromapEXT) X(vkDestroyMicromapEXT) X(vkCmdBuildMicromapsEXT) X(vkGetMicromapBuildSizesEXT) X(vkFreeMemory)
+#define OMM_FUNCTIONS(X) X(vkCreateMicromapEXT) X(vkDestroyMicromapEXT) X(vkCmdBuildMicromapsEXT) X(vkGetMicromapBuildSizesEXT)
 #define DECLARE(n) PFN_##n n;
 DEVICE_FUNCTIONS(DECLARE)
 RT_PIPELINE_FUNCTIONS(DECLARE)
@@ -548,6 +550,7 @@ struct MeshDesc
     void* vertexBuffer;
     void* indexBuffer;
     uint32_t vertexCount, stride, positionOffset, index32, firstGeometry, geometryCount;
+    uint32_t version, reserved; // version: part of the BLAS key, so the caller changes it when the mesh's contents change
 };
 struct GeometryDesc
 {
@@ -567,7 +570,10 @@ struct SceneDesc
 constexpr uint32_t kMaxInstances = 16384, kSlots = 4, kTableSize = 65536, kSizeRing = 256, kSizeStride = 256;
 
 std::mutex g_SceneLock;
-SceneDesc g_Scene;
+// Each scene waits for the build event recorded with it. A build must not read a later scene or later table writes: the main thread
+// can be a frame ahead of the render thread, and their buffers may not exist on the device yet.
+std::map<uint32_t, SceneDesc> g_Scenes;
+uint32_t g_SceneId;
 
 // Resource table writes queue up until the next build event, where Unity's resources can be accessed.
 struct TableWrite
@@ -575,12 +581,15 @@ struct TableWrite
     int slot;
     int kind; // 0 texture, 1 buffer, 2 clear, 3 retire (the caller stopped using the slot; its descriptor stays until a clear)
     void* resource;
+    uint32_t scene; // applied by the build of this scene or a later one
 };
 std::vector<TableWrite> g_TableWrites;
 // Render thread only: Unity buffers that table slots in use point at. Unity only knows a buffer is in use when it's accessed, so each
 // build accesses all of them; otherwise Unity may free a buffer that only traces read, such as a static batch's combined mesh when
 // play mode ends, while traces still in flight read it.
-std::unordered_map<int, void*> g_LiveBuffers;
+// Unity can move a buffer to new storage when it's rewritten (dynamic meshes), so the descriptor follows the VkBuffer it returns.
+struct LiveBuffer { void* resource; VkBuffer buffer; };
+std::unordered_map<int, LiveBuffer> g_LiveBuffers;
 
 struct Slot
 {
@@ -595,8 +604,46 @@ Slot g_Slots[kSlots];
 Buffer g_SizeRing;
 uint32_t g_SizeIndex;
 uint64_t g_Frame;
-std::unordered_map<uint64_t, Accel> g_Blas;
-std::vector<Buffer> g_Garbage;
+struct Blas { Accel accel; uint64_t lastUsed; };
+std::unordered_map<uint64_t, Blas> g_Blas;
+// Builds a BLAS may go unused before it's destroyed. Scenes of different cameras alternate, so more than a few.
+constexpr uint64_t kBlasKeepBuilds = 32;
+// Freed once Unity's safe frame reaches the frame they were last used in.
+struct Garbage { uint64_t frame; Buffer buffer; VkAccelerationStructureKHR accel; };
+std::vector<Garbage> g_Garbage;
+
+void CollectGarbage(const UnityVulkanRecordingState& rs)
+{
+    for (size_t i = 0; i < g_Garbage.size();)
+    {
+        Garbage& g = g_Garbage[i];
+        if (g.frame > rs.safeFrameNumber) { i++; continue; }
+        if (g.accel) vkDestroyAccelerationStructureKHR(g_Device, g.accel, nullptr);
+        if (g.buffer.buffer) { vkDestroyBuffer(g_Device, g.buffer.buffer, nullptr); vkFreeMemory(g_Device, g.buffer.memory, nullptr); }
+        g = g_Garbage.back();
+        g_Garbage.pop_back();
+    }
+}
+
+// Sync marks: the caller takes a mark on the main thread once it stops using something, and the mark has passed when the GPU has
+// finished every frame recorded before it. A mark gets its frame at the next plugin event, which runs after those recordings.
+std::mutex g_SyncLock;
+std::vector<uint64_t> g_SyncPending;
+std::deque<std::pair<uint64_t, uint64_t>> g_SyncResolved; // (mark, frame), both rising
+std::atomic<uint64_t> g_SyncNext{1}, g_SyncResolvedMark{0}, g_SyncPassedMark{0};
+
+void UpdateSync(const UnityVulkanRecordingState& rs)
+{
+    std::lock_guard lock(g_SyncLock);
+    for (uint64_t mark : g_SyncPending) g_SyncResolved.push_back({mark, rs.currentFrameNumber});
+    if (!g_SyncPending.empty()) g_SyncResolvedMark = g_SyncPending.back();
+    g_SyncPending.clear();
+    while (!g_SyncResolved.empty() && g_SyncResolved.front().second <= rs.safeFrameNumber)
+    {
+        g_SyncPassedMark = g_SyncResolved.front().first;
+        g_SyncResolved.pop_front();
+    }
+}
 std::unordered_map<uint64_t, VkImageView> g_Views;
 
 VkShaderStageFlags Stages() { return VK_SHADER_STAGE_COMPUTE_BIT | (g_RtPipeline ? kRtStages : 0); }
@@ -680,6 +727,7 @@ uint64_t MeshKey(const SceneDesc& scene, const MeshDesc& m)
     h = Mix(h, (uint64_t)m.indexBuffer);
     h = Mix(h, ((uint64_t)m.vertexCount << 32) | m.stride);
     h = Mix(h, ((uint64_t)m.positionOffset << 32) | m.index32);
+    h = Mix(h, m.version);
     for (uint32_t g = 0; g < m.geometryCount; g++)
     {
         const GeometryDesc& gd = scene.geometries[m.firstGeometry + g];
@@ -775,7 +823,7 @@ void OnOmm(int, void*)
         ci.size = size.micromapSize;
         ci.type = VK_MICROMAP_TYPE_OPACITY_MICROMAP_EXT;
         if (vkCreateMicromapEXT(g_Device, &ci, nullptr, &a.handle) != VK_SUCCESS) { Log(true, "Micromap: creation failed"); a.failed = true; continue; }
-        g_Garbage.push_back(scratch);
+        g_Garbage.push_back({rs.currentFrameNumber, scratch, VK_NULL_HANDLE});
         bi.dstMicromap = a.handle;
         bi.data.deviceAddress = AddressOf(in.data.buffer);
         bi.triangleArray.deviceAddress = AddressOf(in.descs.buffer);
@@ -809,8 +857,8 @@ struct PendingTable
 
 int g_BuildLogs;
 
-// Builds new BLASes and this frame's TLAS from the latest scene, and applies resource table writes.
-void BuildScene()
+// Builds new BLASes and this frame's TLAS from the scene recorded with the event, and applies the table writes made before it.
+void BuildScene(uint32_t sceneId)
 {
     if (!g_Rt || !(g_Status & S_DeviceReady)) { Log(true, "Build called without a ray tracing device (status 0x%x)", g_Status); return; }
     if (!EnsureResources()) return;
@@ -818,8 +866,13 @@ void BuildScene()
     std::vector<TableWrite> writes;
     {
         std::lock_guard lock(g_SceneLock);
-        scene = g_Scene;
-        writes.swap(g_TableWrites);
+        auto it = g_Scenes.find(sceneId);
+        if (it == g_Scenes.end()) { Log(true, "Build: scene %u is gone", sceneId); return; }
+        scene = std::move(it->second);
+        g_Scenes.erase(g_Scenes.begin(), std::next(it));
+        auto later = std::stable_partition(g_TableWrites.begin(), g_TableWrites.end(), [&](const TableWrite& w) { return w.scene <= sceneId; });
+        writes.assign(g_TableWrites.begin(), later);
+        g_TableWrites.erase(g_TableWrites.begin(), later);
     }
 
     // Unity resource access first: each Access call invalidates the recording state.
@@ -844,7 +897,7 @@ void BuildScene()
                 keys[i] = Mix(keys[i], (uint64_t)it->second.array.get());
             }
         }
-        if (g_Blas.count(keys[i])) continue;
+        if (auto built = g_Blas.find(keys[i]); built != g_Blas.end()) { built->second.lastUsed = g_Frame; continue; }
         bool queued = false;
         for (auto& p : pending) queued = queued || p.key == keys[i];
         if (queued) continue;
@@ -868,8 +921,7 @@ void BuildScene()
     std::vector<PendingTable> table;
     for (const TableWrite& w : writes)
     {
-        if (w.kind == 1) g_LiveBuffers[w.slot] = w.resource;
-        else g_LiveBuffers.erase(w.slot);
+        g_LiveBuffers.erase(w.slot);
         if (w.kind == 3) continue;
         PendingTable t{w};
         if (w.kind == 0 && !g_Vk->AccessTexture(w.resource, UnityVulkanWholeImage, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
@@ -878,12 +930,17 @@ void BuildScene()
         if (w.kind == 1 && !g_Vk->AccessBuffer(w.resource, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
                 kUnityVulkanResourceAccess_PipelineBarrier, &t.buffer))
         { Log(true, "Table slot %d: AccessBuffer failed", w.slot); continue; }
+        if (w.kind == 1) g_LiveBuffers[w.slot] = {w.resource, t.buffer.buffer};
         table.push_back(t);
     }
-    for (auto& [slot, resource] : g_LiveBuffers)
+    for (auto& [slot, live] : g_LiveBuffers)
     {
-        UnityVulkanBuffer unused;
-        g_Vk->AccessBuffer(resource, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT, kUnityVulkanResourceAccess_PipelineBarrier, &unused);
+        PendingTable t{{slot, 1, live.resource, sceneId}};
+        if (!g_Vk->AccessBuffer(live.resource, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
+                kUnityVulkanResourceAccess_PipelineBarrier, &t.buffer) || t.buffer.buffer == live.buffer)
+            continue;
+        live.buffer = t.buffer.buffer;
+        table.push_back(t);
     }
     // Resource table descriptors. A cleared slot keeps its old descriptor: the table is partially bound and the caller stops using it.
     for (const PendingTable& t : table)
@@ -922,6 +979,8 @@ void BuildScene()
     if (!g_Vk->CommandRecordingState(&rs, kUnityVulkanGraphicsQueueAccess_DontCare) || !rs.commandBuffer)
     { Log(true, "No Unity command buffer"); return; }
     VkCommandBuffer cmd = rs.commandBuffer;
+    UpdateSync(rs);
+    CollectGarbage(rs);
     if (g_BuildLogs++ < 3)
         Log(false, "Build: %zu meshes (%zu new), %zu instances, %zu table writes", scene.meshes.size(), pending.size(), scene.instances.size(), table.size());
 
@@ -982,12 +1041,12 @@ void BuildScene()
         if (!MakeAccel(size.accelerationStructureSize, VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, blas) ||
             !MakeBuffer(size.buildScratchSize + g_ScratchAlignment, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false, scratch))
         { Log(true, "BLAS allocation failed"); return; }
-        g_Garbage.push_back(scratch);
+        g_Garbage.push_back({rs.currentFrameNumber, scratch, VK_NULL_HANDLE});
         b.dstAccelerationStructure = blas.handle;
         b.scratchData.deviceAddress = AlignUp(scratch.address, g_ScratchAlignment);
         const VkAccelerationStructureBuildRangeInfoKHR* rangePointer = ranges.data();
         vkCmdBuildAccelerationStructuresKHR(cmd, 1, &b, &rangePointer);
-        g_Blas[p.key] = blas;
+        g_Blas[p.key] = {blas, g_Frame};
         Log(false, "Built BLAS: %u geometries (%u with micromaps), %u triangles (%llu bytes)", m.geometryCount, micromaps, total,
             (unsigned long long)size.accelerationStructureSize);
     }
@@ -1010,7 +1069,7 @@ void BuildScene()
         dst.mask = src.mask ? src.mask : 0xFF;
         dst.instanceShaderBindingTableRecordOffset = 0;
         dst.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR | src.flags;
-        dst.accelerationStructureReference = blas->second.address;
+        dst.accelerationStructureReference = blas->second.accel.address;
     }
     VkAccelerationStructureGeometryKHR tg{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
     tg.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
@@ -1034,9 +1093,17 @@ void BuildScene()
     VkWriteDescriptorSet extra{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, &extraWrite, g_ExtraSets[slotIndex], 0, 0, 1, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR};
     vkUpdateDescriptorSets(g_Device, 1, &extra, 0, nullptr);
     g_CurrentExtra = g_ExtraSets[slotIndex];
+
+    // A mesh that changes gets a new BLAS each time; the old ones go once no recent scene used them.
+    for (auto it = g_Blas.begin(); it != g_Blas.end();)
+    {
+        if (it->second.lastUsed + kBlasKeepBuilds >= g_Frame) { ++it; continue; }
+        g_Garbage.push_back({rs.currentFrameNumber, it->second.accel.storage, it->second.accel.handle});
+        it = g_Blas.erase(it);
+    }
 }
 
-void UNITY_INTERFACE_API OnBuild(int, void*) { BuildScene(); }
+void UNITY_INTERFACE_API OnBuild(int, void* data) { BuildScene((uint32_t)reinterpret_cast<uintptr_t>(data)); }
 
 // ---------------------------------------------------------------- carrier swap
 // Unity compiles and binds a carrier compute shader that declares the real program's resources, minus the TLAS. The next dispatch
@@ -1491,6 +1558,7 @@ void UNITY_INTERFACE_API OnArm(int, void* data)
     if (!program) { Log(true, "Arm: unknown program %p", data); return; }
     UnityVulkanRecordingState rs{};
     g_Vk->CommandRecordingState(&rs, kUnityVulkanGraphicsQueueAccess_DontCare);
+    if (rs.currentFrameNumber) UpdateSync(rs);
     if (g_Counters[0]++ < 3) Log(false, "Arm: program on command buffer %p (level %d, subpass %d)", (void*)rs.commandBuffer, rs.commandBufferLevel, rs.subPassIndex);
     std::lock_guard lock(g_Track);
     // An arm whose dispatch never came (Unity skipped it, or the domain reloaded) must not run on a later dispatch of a matching carrier.
@@ -1764,34 +1832,53 @@ UNITY_INTERFACE_EXPORT void VRT_GetCounters(uint64_t* out) { for (int i = 0; i <
 UNITY_INTERFACE_EXPORT void VRT_TableSetTexture(int slot, void* texture)
 {
     std::lock_guard lock(g_SceneLock);
-    g_TableWrites.push_back({slot, 0, texture});
+    g_TableWrites.push_back({slot, 0, texture, g_SceneId + 1});
 }
 
 UNITY_INTERFACE_EXPORT void VRT_TableSetBuffer(int slot, void* buffer, uint32_t)
 {
     std::lock_guard lock(g_SceneLock);
-    g_TableWrites.push_back({slot, 1, buffer});
+    g_TableWrites.push_back({slot, 1, buffer, g_SceneId + 1});
 }
 
 UNITY_INTERFACE_EXPORT void VRT_TableClear(int slot)
 {
     std::lock_guard lock(g_SceneLock);
-    g_TableWrites.push_back({slot, 2, nullptr});
+    g_TableWrites.push_back({slot, 2, nullptr, g_SceneId + 1});
 }
 
 UNITY_INTERFACE_EXPORT void VRT_TableRetire(int slot)
 {
     std::lock_guard lock(g_SceneLock);
-    g_TableWrites.push_back({slot, 3, nullptr});
+    g_TableWrites.push_back({slot, 3, nullptr, g_SceneId + 1});
 }
 
-UNITY_INTERFACE_EXPORT void VRT_SetScene(const MeshDesc* meshes, int meshCount, const GeometryDesc* geometries, int geometryCount,
+// Returns the id to pass as the build event's data.
+UNITY_INTERFACE_EXPORT uint32_t VRT_SetScene(const MeshDesc* meshes, int meshCount, const GeometryDesc* geometries, int geometryCount,
     const InstanceDesc* instances, int instanceCount)
 {
     std::lock_guard lock(g_SceneLock);
-    g_Scene.meshes.assign(meshes, meshes + meshCount);
-    g_Scene.geometries.assign(geometries, geometries + geometryCount);
-    g_Scene.instances.assign(instances, instances + instanceCount);
+    // Scenes whose build never ran (Unity dropped the command buffer) pile up otherwise.
+    while (g_Scenes.size() >= 16) g_Scenes.erase(g_Scenes.begin());
+    SceneDesc& scene = g_Scenes[++g_SceneId];
+    scene.meshes.assign(meshes, meshes + meshCount);
+    scene.geometries.assign(geometries, geometries + geometryCount);
+    scene.instances.assign(instances, instances + instanceCount);
+    return g_SceneId;
+}
+
+UNITY_INTERFACE_EXPORT uint64_t VRT_SyncMark()
+{
+    std::lock_guard lock(g_SyncLock);
+    uint64_t mark = g_SyncNext++;
+    g_SyncPending.push_back(mark);
+    return mark;
+}
+
+// 1: the GPU is done with everything recorded before the mark. 0: not yet. -1: no plugin event has run since the mark was taken.
+UNITY_INTERFACE_EXPORT int VRT_SyncPassed(uint64_t mark)
+{
+    return mark <= g_SyncPassedMark ? 1 : mark <= g_SyncResolvedMark ? 0 : -1;
 }
 
 UNITY_INTERFACE_EXPORT int VRT_GetBuildEventId() { return g_BuildEventId; }

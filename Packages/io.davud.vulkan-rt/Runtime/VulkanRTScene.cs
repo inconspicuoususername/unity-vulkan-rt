@@ -14,6 +14,7 @@ namespace VulkanRT
         {
             public IntPtr VertexBuffer, IndexBuffer;
             public uint VertexCount, Stride, PositionOffset, Index32, FirstGeometry, GeometryCount;
+            public uint Version, Reserved;
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -31,13 +32,13 @@ namespace VulkanRT
 
         [DllImport(VulkanRayTracing.Plugin)] private static extern int VRT_GetBuildEventId();
         [DllImport(VulkanRayTracing.Plugin)] private static extern IntPtr VRT_GetBuildCallback();
-        [DllImport(VulkanRayTracing.Plugin)] private static extern void VRT_SetScene(MeshDesc* meshes, int meshCount, GeometryDesc* geometries,
+        [DllImport(VulkanRayTracing.Plugin)] private static extern uint VRT_SetScene(MeshDesc* meshes, int meshCount, GeometryDesc* geometries,
             int geometryCount, InstanceDesc* instances, int instanceCount);
 
         private static readonly List<MeshDesc> s_Meshes = new();
         private static readonly List<GeometryDesc> s_Geometries = new();
         private static readonly List<InstanceDesc> s_Instances = new();
-        private static readonly Dictionary<(Mesh, int, int, ulong), int> s_MeshIndices = new();
+        private static readonly Dictionary<(Mesh, int, int, ulong, uint), int> s_MeshIndices = new();
 
         // Starts a new scene description. BLASes persist in the plugin across scenes, keyed by buffers and sub-mesh ranges.
         public static void Clear()
@@ -54,15 +55,18 @@ namespace VulkanRT
 
         // Only sub-meshes firstSubMesh .. firstSubMesh + subMeshCount - 1, as geometries 0..subMeshCount - 1; bit s of opaqueSubMeshes
         // is geometry s. For a statically batched renderer: its range of the combined mesh (MeshRenderer.subMeshStartIndex).
-        public static int AddMesh(Mesh mesh, int firstSubMesh, int subMeshCount, ulong opaqueSubMeshes = ~0ul)
+        // version: the plugin builds a new BLAS when it changes. Pass a new value whenever the mesh's contents changed, every frame
+        // for a mesh that is rewritten every frame; meshes that never change keep 0.
+        public static int AddMesh(Mesh mesh, int firstSubMesh, int subMeshCount, ulong opaqueSubMeshes = ~0ul, uint version = 0)
         {
             subMeshCount = Mathf.Min(subMeshCount, mesh.subMeshCount - firstSubMesh);
-            if (firstSubMesh < 0 || subMeshCount <= 0)
+            // A cleared mesh has no buffers.
+            if (firstSubMesh < 0 || subMeshCount <= 0 || mesh.vertexCount == 0)
                 return -1;
-            var key = (mesh, firstSubMesh, subMeshCount, opaqueSubMeshes);
+            var key = (mesh, firstSubMesh, subMeshCount, opaqueSubMeshes, version);
             if (s_MeshIndices.TryGetValue(key, out int index))
                 return index;
-            index = Describe(mesh, firstSubMesh, subMeshCount, opaqueSubMeshes);
+            index = Describe(mesh, firstSubMesh, subMeshCount, opaqueSubMeshes, version);
             s_MeshIndices.Add(key, index);
             return index;
         }
@@ -95,12 +99,19 @@ namespace VulkanRT
             fixed (MeshDesc* pm = meshes)
             fixed (GeometryDesc* pg = geometries)
             fixed (InstanceDesc* pi = instances)
-                VRT_SetScene(pm, meshes.Length, pg, geometries.Length, pi, instances.Length);
-            cmd.IssuePluginEventAndData(VRT_GetBuildCallback(), VRT_GetBuildEventId(), IntPtr.Zero);
+            {
+                // The id ties the event to this scene: by the time it runs, a later frame's scene may already be set.
+                uint scene = VRT_SetScene(pm, meshes.Length, pg, geometries.Length, pi, instances.Length);
+                cmd.IssuePluginEventAndData(VRT_GetBuildCallback(), VRT_GetBuildEventId(), (IntPtr)scene);
+            }
         }
 
-        private static int Describe(Mesh mesh, int firstSubMesh, int subMeshCount, ulong opaque)
+        private static int Describe(Mesh mesh, int firstSubMesh, int subMeshCount, ulong opaque, uint version)
         {
+            // A mesh changed from script is uploaded when it's next drawn, which can replace its buffers after the pointers below
+            // were taken. Uploading now keeps them valid for this frame.
+            if (mesh.isReadable)
+                mesh.UploadMeshData(false);
             if (!mesh.HasVertexAttribute(VertexAttribute.Position) || mesh.GetVertexAttributeFormat(VertexAttribute.Position) != VertexAttributeFormat.Float32)
                 return -1;
             int stream = mesh.GetVertexAttributeStream(VertexAttribute.Position);
@@ -111,7 +122,8 @@ namespace VulkanRT
             {
                 VertexBuffer = vertices, IndexBuffer = indices, VertexCount = (uint)mesh.vertexCount,
                 Stride = (uint)mesh.GetVertexBufferStride(stream), PositionOffset = (uint)mesh.GetVertexAttributeOffset(VertexAttribute.Position),
-                Index32 = mesh.indexFormat == IndexFormat.UInt32 ? 1u : 0u, FirstGeometry = (uint)s_Geometries.Count, GeometryCount = (uint)subMeshCount
+                Index32 = mesh.indexFormat == IndexFormat.UInt32 ? 1u : 0u, FirstGeometry = (uint)s_Geometries.Count, GeometryCount = (uint)subMeshCount,
+                Version = version
             };
             for (int s = 0; s < subMeshCount; s++)
             {

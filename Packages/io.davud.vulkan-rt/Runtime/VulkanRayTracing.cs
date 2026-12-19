@@ -21,6 +21,8 @@ namespace VulkanRT
         [DllImport(Plugin)] private static extern void VRT_TableSetBuffer(int slot, IntPtr buffer, uint size);
         [DllImport(Plugin)] private static extern void VRT_TableClear(int slot);
         [DllImport(Plugin)] private static extern void VRT_TableRetire(int slot);
+        [DllImport(Plugin)] private static extern ulong VRT_SyncMark();
+        [DllImport(Plugin)] private static extern int VRT_SyncPassed(ulong mark);
         [DllImport(Plugin)] private static extern void VRT_SetPipelineCachePath(string path);
         [DllImport(Plugin)] private static extern void VRT_SetVerbose(bool verbose);
 
@@ -101,5 +103,17 @@ namespace VulkanRT
         // Call as soon as no new work reads the slot, before Clear. Until then the plugin keeps the slot's buffer marked in use every
         // build, so Unity doesn't free it under traces that only read it through the table.
         public static void RetireTableSlot(int slot) => VRT_TableRetire(slot);
+
+        // Take a mark once nothing new uses a resource; it has passed when the GPU has finished every frame recorded before it, by
+        // Unity's own safe frame number. Marks get their frame at the next plugin event (a scene build or a program arm).
+        public static ulong SyncMark() => VRT_SyncMark();
+
+        // True once the mark has passed, false while it hasn't, null when no plugin event has run since it was taken (nothing is
+        // tracing, so the caller falls back to counting frames).
+        public static bool? SyncPassed(ulong mark)
+        {
+            int state = VRT_SyncPassed(mark);
+            return state < 0 ? null : state > 0;
+        }
     }
 }
