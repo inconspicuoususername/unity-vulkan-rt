@@ -66,11 +66,11 @@ namespace VulkanRT
             if (SystemInfo.graphicsDeviceType != GraphicsDeviceType.Vulkan)
                 return false;
 
-#if UNITY_EDITOR || DEVELOPMENT_BUILD
-      VRT_SetVerbose(true);
-#endif
             try
             {
+#if UNITY_EDITOR || DEVELOPMENT_BUILD
+                VRT_SetVerbose(true);
+#endif
                 if ((VRT_GetStatus() & DeviceReady) == 0)
                     return false;
                 int expected = Marshal.SizeOf<VulkanRTScene.MeshDesc>() << 16 | Marshal.SizeOf<VulkanRTScene.GeometryDesc>() << 8 |
