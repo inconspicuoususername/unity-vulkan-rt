@@ -550,7 +550,9 @@ struct MeshDesc
     void* vertexBuffer;
     void* indexBuffer;
     uint32_t vertexCount, stride, positionOffset, index32, firstGeometry, geometryCount;
-    uint32_t version, reserved; // version: part of the BLAS key, so the caller changes it when the mesh's contents change
+    // version: the caller changes it when the mesh's contents change. Part of the BLAS key, so a new version is a new BLAS; a deforming
+    // mesh (flags bit 0) keeps its BLAS and refits it instead.
+    uint32_t version, flags;
 };
 struct GeometryDesc
 {
@@ -604,7 +606,18 @@ Slot g_Slots[kSlots];
 Buffer g_SizeRing;
 uint32_t g_SizeIndex;
 uint64_t g_Frame;
-struct Blas { Accel accel; uint64_t lastUsed; };
+struct Blas
+{
+    Accel accel;
+    uint64_t lastUsed;
+    // Deforming meshes only: their own scratch, the version last built or refitted, and refits since the last full build.
+    Buffer scratch;
+    VkDeviceSize size = 0, scratchSize = 0;
+    uint32_t version = 0, refits = 0;
+    bool deforming = false;
+};
+// A refit keeps the tree and only moves its boxes, so tracing slows down as the pose drifts from the built one.
+constexpr uint32_t kRefitsPerRebuild = 32;
 std::unordered_map<uint64_t, Blas> g_Blas;
 // Builds a BLAS may go unused before it's destroyed. Scenes of different cameras alternate, so more than a few.
 constexpr uint64_t kBlasKeepBuilds = 32;
@@ -727,7 +740,7 @@ uint64_t MeshKey(const SceneDesc& scene, const MeshDesc& m)
     h = Mix(h, (uint64_t)m.indexBuffer);
     h = Mix(h, ((uint64_t)m.vertexCount << 32) | m.stride);
     h = Mix(h, ((uint64_t)m.positionOffset << 32) | m.index32);
-    h = Mix(h, m.version);
+    h = Mix(h, (m.flags & 1) ? ~0ull : m.version);
     for (uint32_t g = 0; g < m.geometryCount; g++)
     {
         const GeometryDesc& gd = scene.geometries[m.firstGeometry + g];
@@ -847,6 +860,7 @@ struct PendingBlas
     UnityVulkanBuffer vertices, indices;
     std::vector<UnityVulkanBuffer> ommIndices; // per geometry; empty buffer when it has no micromap
     size_t index;
+    bool exists = false; // a deforming mesh's BLAS with an older version
 };
 struct PendingTable
 {
@@ -897,12 +911,19 @@ void BuildScene(uint32_t sceneId)
                 keys[i] = Mix(keys[i], (uint64_t)it->second.array.get());
             }
         }
-        if (auto built = g_Blas.find(keys[i]); built != g_Blas.end()) { built->second.lastUsed = g_Frame; continue; }
+        bool exists = false;
+        if (auto built = g_Blas.find(keys[i]); built != g_Blas.end())
+        {
+            built->second.lastUsed = g_Frame;
+            if (!built->second.deforming || built->second.version == m.version) continue;
+            exists = true;
+        }
         bool queued = false;
         for (auto& p : pending) queued = queued || p.key == keys[i];
         if (queued) continue;
         PendingBlas p{&m, keys[i]};
         p.index = i;
+        p.exists = exists;
         if (!g_Vk->AccessBuffer(m.vertexBuffer, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, VK_ACCESS_SHADER_READ_BIT,
                 kUnityVulkanResourceAccess_PipelineBarrier, &p.vertices) ||
             !g_Vk->AccessBuffer(m.indexBuffer, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, VK_ACCESS_SHADER_READ_BIT,
@@ -984,6 +1005,12 @@ void BuildScene(uint32_t sceneId)
     if (g_BuildLogs++ < 3)
         Log(false, "Build: %zu meshes (%zu new), %zu instances, %zu table writes", scene.meshes.size(), pending.size(), scene.instances.size(), table.size());
 
+    // Refits write structures that earlier traces in this command buffer may have read.
+    bool refits = false;
+    for (const PendingBlas& p : pending) refits = refits || p.exists;
+    if (refits)
+        Barrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR,
+            VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR);
     for (const PendingBlas& p : pending)
     {
         const MeshDesc& m = *p.mesh;
@@ -1031,11 +1058,52 @@ void BuildScene(uint32_t sceneId)
         }
         VkAccelerationStructureBuildGeometryInfoKHR b{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
         b.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
-        b.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+        bool deforming = (m.flags & 1) != 0;
+        b.flags = deforming ? VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR | VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR
+            : VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
         b.geometryCount = (uint32_t)geometries.size();
         b.pGeometries = geometries.data();
         VkAccelerationStructureBuildSizesInfoKHR size{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
         vkGetAccelerationStructureBuildSizesKHR(g_Device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &b, counts.data(), &size);
+        const VkAccelerationStructureBuildRangeInfoKHR* rangePointer = ranges.data();
+        if (deforming)
+        {
+            // Refitted or rebuilt in place, so the BLAS keeps its address and its own scratch.
+            VkDeviceSize scratchSize = std::max(size.buildScratchSize, size.updateScratchSize) + g_ScratchAlignment;
+            auto existing = p.exists ? g_Blas.find(p.key) : g_Blas.end();
+            if (existing != g_Blas.end() && (existing->second.size < size.accelerationStructureSize || existing->second.scratchSize < scratchSize))
+            {
+                g_Garbage.push_back({rs.currentFrameNumber, existing->second.accel.storage, existing->second.accel.handle});
+                g_Garbage.push_back({rs.currentFrameNumber, existing->second.scratch, VK_NULL_HANDLE});
+                g_Blas.erase(existing);
+                existing = g_Blas.end();
+            }
+            if (existing == g_Blas.end())
+            {
+                Blas created;
+                created.deforming = true;
+                created.size = size.accelerationStructureSize;
+                created.scratchSize = scratchSize;
+                if (!MakeAccel(created.size, VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, created.accel) ||
+                    !MakeBuffer(scratchSize, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false, created.scratch))
+                { Log(true, "BLAS allocation failed"); return; }
+                existing = g_Blas.emplace(p.key, created).first;
+                existing->second.refits = kRefitsPerRebuild; // nothing to refit yet
+                Log(false, "Built deforming BLAS: %u geometries, %u triangles (%llu bytes)", m.geometryCount, total,
+                    (unsigned long long)size.accelerationStructureSize);
+            }
+            Blas& blas = existing->second;
+            bool refit = blas.refits < kRefitsPerRebuild;
+            b.mode = refit ? VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR : VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+            b.srcAccelerationStructure = refit ? blas.accel.handle : VK_NULL_HANDLE;
+            b.dstAccelerationStructure = blas.accel.handle;
+            b.scratchData.deviceAddress = AlignUp(blas.scratch.address, g_ScratchAlignment);
+            vkCmdBuildAccelerationStructuresKHR(cmd, 1, &b, &rangePointer);
+            blas.refits = refit ? blas.refits + 1 : 0;
+            blas.version = m.version;
+            blas.lastUsed = g_Frame;
+            continue;
+        }
         Accel blas;
         Buffer scratch;
         if (!MakeAccel(size.accelerationStructureSize, VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, blas) ||
@@ -1044,7 +1112,6 @@ void BuildScene(uint32_t sceneId)
         g_Garbage.push_back({rs.currentFrameNumber, scratch, VK_NULL_HANDLE});
         b.dstAccelerationStructure = blas.handle;
         b.scratchData.deviceAddress = AlignUp(scratch.address, g_ScratchAlignment);
-        const VkAccelerationStructureBuildRangeInfoKHR* rangePointer = ranges.data();
         vkCmdBuildAccelerationStructuresKHR(cmd, 1, &b, &rangePointer);
         g_Blas[p.key] = {blas, g_Frame};
         Log(false, "Built BLAS: %u geometries (%u with micromaps), %u triangles (%llu bytes)", m.geometryCount, micromaps, total,
@@ -1099,6 +1166,7 @@ void BuildScene(uint32_t sceneId)
     {
         if (it->second.lastUsed + kBlasKeepBuilds >= g_Frame) { ++it; continue; }
         g_Garbage.push_back({rs.currentFrameNumber, it->second.accel.storage, it->second.accel.handle});
+        if (it->second.scratch.buffer) g_Garbage.push_back({rs.currentFrameNumber, it->second.scratch, VK_NULL_HANDLE});
         it = g_Blas.erase(it);
     }
 }

@@ -14,7 +14,7 @@ namespace VulkanRT
         {
             public IntPtr VertexBuffer, IndexBuffer;
             public uint VertexCount, Stride, PositionOffset, Index32, FirstGeometry, GeometryCount;
-            public uint Version, Reserved;
+            public uint Version, Flags;
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -39,6 +39,7 @@ namespace VulkanRT
         private static readonly List<GeometryDesc> s_Geometries = new();
         private static readonly List<InstanceDesc> s_Instances = new();
         private static readonly Dictionary<(Mesh, int, int, ulong, uint), int> s_MeshIndices = new();
+        private static readonly Dictionary<(IntPtr, int, int, ulong), int> s_DeformingIndices = new();
 
         // Starts a new scene description. BLASes persist in the plugin across scenes, keyed by buffers and sub-mesh ranges.
         public static void Clear()
@@ -47,6 +48,7 @@ namespace VulkanRT
             s_Geometries.Clear();
             s_Instances.Clear();
             s_MeshIndices.Clear();
+            s_DeformingIndices.Clear();
         }
 
         // Adds a mesh with one geometry per sub-mesh, or returns the index it already has. Bit s of opaqueSubMeshes marks sub-mesh s
@@ -66,8 +68,25 @@ namespace VulkanRT
             var key = (mesh, firstSubMesh, subMeshCount, opaqueSubMeshes, version);
             if (s_MeshIndices.TryGetValue(key, out int index))
                 return index;
-            index = Describe(mesh, firstSubMesh, subMeshCount, opaqueSubMeshes, version);
+            index = Describe(mesh, firstSubMesh, subMeshCount, opaqueSubMeshes, version, IntPtr.Zero);
             s_MeshIndices.Add(key, index);
+            return index;
+        }
+
+        // A mesh whose vertices deform every frame, such as a skinned renderer's: indices and sub-meshes come from the mesh, positions
+        // from vertices (GraphicsBuffer.GetNativeBufferPtr), a buffer laid out like the mesh's vertex stream 0. Each vertices buffer
+        // gets its own BLAS, which the plugin refits when version changes and rebuilds now and then. Fill the buffer earlier in the
+        // command stream than Build.
+        public static int AddDeformingMesh(Mesh mesh, IntPtr vertices, int firstSubMesh, int subMeshCount, ulong opaqueSubMeshes, uint version)
+        {
+            subMeshCount = Mathf.Min(subMeshCount, mesh.subMeshCount - firstSubMesh);
+            if (vertices == IntPtr.Zero || firstSubMesh < 0 || subMeshCount <= 0 || mesh.vertexCount == 0)
+                return -1;
+            var key = (vertices, firstSubMesh, subMeshCount, opaqueSubMeshes);
+            if (s_DeformingIndices.TryGetValue(key, out int index))
+                return index;
+            index = Describe(mesh, firstSubMesh, subMeshCount, opaqueSubMeshes, version, vertices);
+            s_DeformingIndices.Add(key, index);
             return index;
         }
 
@@ -106,7 +125,7 @@ namespace VulkanRT
             }
         }
 
-        private static int Describe(Mesh mesh, int firstSubMesh, int subMeshCount, ulong opaque, uint version)
+        private static int Describe(Mesh mesh, int firstSubMesh, int subMeshCount, ulong opaque, uint version, IntPtr deformedVertices)
         {
             // A mesh changed from script is uploaded when it's next drawn, which can replace its buffers after the pointers below
             // were taken. Uploading now keeps them valid for this frame.
@@ -115,7 +134,10 @@ namespace VulkanRT
             if (!mesh.HasVertexAttribute(VertexAttribute.Position) || mesh.GetVertexAttributeFormat(VertexAttribute.Position) != VertexAttributeFormat.Float32)
                 return -1;
             int stream = mesh.GetVertexAttributeStream(VertexAttribute.Position);
-            IntPtr vertices = mesh.GetNativeVertexBufferPtr(stream), indices = mesh.GetNativeIndexBufferPtr();
+            bool deforming = deformedVertices != IntPtr.Zero;
+            if (deforming && stream != 0)
+                return -1;
+            IntPtr vertices = deforming ? deformedVertices : mesh.GetNativeVertexBufferPtr(stream), indices = mesh.GetNativeIndexBufferPtr();
             if (vertices == IntPtr.Zero || indices == IntPtr.Zero)
                 return -1;
             var desc = new MeshDesc
@@ -123,7 +145,7 @@ namespace VulkanRT
                 VertexBuffer = vertices, IndexBuffer = indices, VertexCount = (uint)mesh.vertexCount,
                 Stride = (uint)mesh.GetVertexBufferStride(stream), PositionOffset = (uint)mesh.GetVertexAttributeOffset(VertexAttribute.Position),
                 Index32 = mesh.indexFormat == IndexFormat.UInt32 ? 1u : 0u, FirstGeometry = (uint)s_Geometries.Count, GeometryCount = (uint)subMeshCount,
-                Version = version
+                Version = version, Flags = deforming ? 1u : 0u
             };
             for (int s = 0; s < subMeshCount; s++)
             {
