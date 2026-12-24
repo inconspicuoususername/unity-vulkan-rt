@@ -32,4 +32,13 @@ std::vector<std::string> RrInstanceExtensions();
 std::vector<std::string> RrDeviceExtensions(VkInstance instance, VkPhysicalDevice physicalDevice);
 void RrInit(PFN_vkGetInstanceProcAddr gipa, PFN_vkGetDeviceProcAddr gdpa);
 void RrShutdown();
+
+// Released denoisers (nrd.cpp) and ray reconstruction features (rr.cpp) are destroyed once the GPU is done with them. Their own events do
+// that too, but those stop when the effect is turned off. Collect runs on the render thread, the rest on any thread.
+void NrdCollect(uint64_t safeFrame, uint64_t currentFrame);
+bool NrdNeedsCollect();
+int NrdInstanceCount();
+void RrCollect(uint64_t safeFrame, uint64_t currentFrame);
+bool RrNeedsCollect();
+int RrInstanceCount();
 }

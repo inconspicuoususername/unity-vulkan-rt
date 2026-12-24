@@ -1,6 +1,7 @@
 // DLSS Ray Reconstruction on Unity's Vulkan device, through NGX. The RR snippet (libnvidia-ngx-dlssd.so.*) is loaded from the
 // plugin's own folder; the driver only provides NGX core.
 #include "shared.h"
+#include <atomic>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -62,6 +63,7 @@ int g_NextId = 1;
 
 // Render thread only.
 std::vector<Retired> g_Retired;
+std::atomic<int> g_RetiredCount; // for other threads
 NVSDK_NGX_Parameter* g_Params;
 bool g_Initialized, g_Available;
 int g_Logs;
@@ -120,7 +122,11 @@ NVSDK_NGX_FeatureDiscoveryInfo DiscoveryInfo()
     return d;
 }
 
-void Retire(uint64_t frame, NVSDK_NGX_Handle* handle, VkImageView view) { g_Retired.push_back({frame, handle, view}); }
+void Retire(uint64_t frame, NVSDK_NGX_Handle* handle, VkImageView view)
+{
+    g_Retired.push_back({frame, handle, view});
+    g_RetiredCount = (int)g_Retired.size();
+}
 
 void Collect(const vrt::Context& c, uint64_t safeFrame, uint64_t currentFrame)
 {
@@ -139,6 +145,7 @@ void Collect(const vrt::Context& c, uint64_t safeFrame, uint64_t currentFrame)
         g_Retired[i] = g_Retired.back();
         g_Retired.pop_back();
     }
+    g_RetiredCount = (int)g_Retired.size();
 }
 
 void UNITY_INTERFACE_API OnEvaluate(int, void* data)
@@ -346,6 +353,23 @@ void vrt::RrShutdown()
     NVSDK_NGX_VULKAN_Shutdown1(c->device);
     g_Params = nullptr;
     g_Initialized = g_Available = false;
+}
+
+void vrt::RrCollect(uint64_t safeFrame, uint64_t currentFrame)
+{
+    if (const Context* c = GetContext()) ::Collect(*c, safeFrame, currentFrame);
+}
+
+bool vrt::RrNeedsCollect()
+{
+    std::lock_guard lock(g_Lock);
+    return g_RetiredCount > 0 || !g_Released.empty();
+}
+
+int vrt::RrInstanceCount()
+{
+    std::lock_guard lock(g_Lock);
+    return (int)g_Instances.size();
 }
 
 extern "C"

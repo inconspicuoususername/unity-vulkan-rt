@@ -11,5 +11,10 @@ strip --strip-debug -o "$out/.GfxPluginVulkanRT.so.tmp" build/GfxPluginVulkanRT.
 mv -f "$out/.GfxPluginVulkanRT.so.tmp" "$out/GfxPluginVulkanRT.so"
 # The RR snippet NGX loads from the plugin's folder. Its extension isn't .so, so Unity leaves it alone.
 dlss="${DLSS_SDK:-$(sed -n 's/^DLSS_SDK:PATH=//p' build/CMakeCache.txt)}"
-for f in "$dlss"/lib/Linux_x86_64/rel/libnvidia-ngx-dlssd.so.*; do cp -f "$f" "$out/"; done
+for f in "$dlss"/lib/Linux_x86_64/rel/libnvidia-ngx-dlssd.so.*; do
+    name="$(basename "$f")"
+    cmp -s "$f" "$out/$name" && continue
+    cp "$f" "$out/.$name.tmp"
+    mv -f "$out/.$name.tmp" "$out/$name"
+done
 echo "Copied to $out"

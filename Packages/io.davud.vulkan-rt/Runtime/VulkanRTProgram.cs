@@ -11,7 +11,7 @@ using UnityEngine.Rendering;
 
 namespace VulkanRT
 {
-    public sealed class VulkanRTProgram
+    public sealed class VulkanRTProgram : IDisposable
     {
         // Names in the program bound by the plugin, not by the carrier. Null keeps the default.
         public struct BindingNames
@@ -27,20 +27,29 @@ namespace VulkanRT
         [DllImport(VulkanRayTracing.Plugin)] private static extern IntPtr VRT_CreateProgram(byte[] code, int size, string entry, string[] bindingNames);
         [DllImport(VulkanRayTracing.Plugin)] private static extern IntPtr VRT_CreateRayTracingProgram(byte[] raygen, int size, string entry,
             int callableCount, IntPtr[] callables, int[] sizes, string[] entries, string[] bindingNames);
+        [DllImport(VulkanRayTracing.Plugin)] private static extern void VRT_ReleaseProgram(IntPtr program);
         [DllImport(VulkanRayTracing.Plugin)] private static extern ulong VRT_GetProgramDispatches(IntPtr program);
         [DllImport(VulkanRayTracing.Plugin)] private static extern int VRT_GetProgramError(IntPtr program, byte[] buffer, int size);
         [DllImport(VulkanRayTracing.Plugin)] private static extern int VRT_GetArmEventId();
         [DllImport(VulkanRayTracing.Plugin)] private static extern IntPtr VRT_GetArmCallback();
 
-        private readonly IntPtr _handle;
+        private IntPtr _handle;
         private readonly byte[] _error = new byte[2048];
 
         private VulkanRTProgram(IntPtr handle) => _handle = handle;
 
-        // Programs live as long as the plugin; there is no destroy.
         public bool IsValid => _handle != IntPtr.Zero;
 
-        // Dispatches swapped so far.
+        // The plugin keeps a few released programs with their pipelines, and creating the same program again returns the kept one. So
+        // passes can be recreated without waiting for their pipelines to be built again.
+        public void Dispose()
+        {
+            if (IsValid)
+                VRT_ReleaseProgram(_handle);
+            _handle = IntPtr.Zero;
+        }
+
+        // Dispatches swapped so far, by every object of the same program.
         public ulong Dispatches => IsValid ? VRT_GetProgramDispatches(_handle) : 0;
 
         // Why the swap failed (carrier mismatch, pipeline creation), or null.

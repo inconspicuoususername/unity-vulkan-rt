@@ -1,6 +1,7 @@
 // NRD on Unity's Vulkan device: NRI wraps the device, Unity's images and its command buffer, and NRD's own integration layer
 // records the denoisers.
 #include "shared.h"
+#include <atomic>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -70,6 +71,7 @@ int g_NextId = 1;
 
 // Render thread only.
 std::vector<Retired> g_Retired;
+std::atomic<int> g_RetiredCount; // for other threads
 nri::Device* g_Nri;
 nri::CoreInterface g_Core;
 nri::WrapperVKInterface g_Wrapper;
@@ -146,6 +148,7 @@ void Collect(uint64_t safeFrame, uint64_t currentFrame)
         if (g_Retired[i].frame <= safeFrame) { g_Retired[i] = std::move(g_Retired.back()); g_Retired.pop_back(); }
         else i++;
     }
+    g_RetiredCount = (int)g_Retired.size();
 }
 
 bool Recreate(Instance& instance, uint16_t width, uint16_t height, uint64_t currentFrame)
@@ -257,6 +260,23 @@ void UNITY_INTERFACE_API OnDenoise(int, void* data)
     for (nri::Texture* t : textures)
         if (t) g_Core.DestroyTexture(t);
 }
+}
+
+void vrt::NrdCollect(uint64_t safeFrame, uint64_t currentFrame)
+{
+    Collect(safeFrame, currentFrame);
+}
+
+bool vrt::NrdNeedsCollect()
+{
+    std::lock_guard lock(g_Lock);
+    return g_RetiredCount > 0 || !g_Released.empty();
+}
+
+int vrt::NrdInstanceCount()
+{
+    std::lock_guard lock(g_Lock);
+    return (int)g_Instances.size();
 }
 
 extern "C"

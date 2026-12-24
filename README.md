@@ -42,6 +42,6 @@ Tested on Linux x86_64, on Unity 6.3 on an RTX 5070 Ti
 
 ## TODO
 
-- Programs and the NRD and Ray Reconstruction frame data slots are never freed
+- Released programs are freed late: the plugin keeps up to 8 of them with their pipelines, so creating the same program again is instant. The NRD and Ray Reconstruction frame data slots are never freed. `VulkanRTResourceCounts.Read()` shows what the plugin holds.
 - One scene (TLAS) for the whole process
 - Plugin events and Unity's own dispatches aren't ordered within a frame (they can land in different command buffers), so data a dispatch writes should be handed to a plugin event in a later frame. An armed program that isn't dispatched within two frames is dropped.

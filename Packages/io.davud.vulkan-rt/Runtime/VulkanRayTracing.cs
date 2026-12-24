@@ -25,7 +25,7 @@ namespace VulkanRT
         [DllImport(Plugin)] private static extern int VRT_SyncPassed(ulong mark);
         [DllImport(Plugin)] private static extern void VRT_SetPipelineCachePath(string path);
         [DllImport(Plugin)] private static extern void VRT_SetVerbose(bool verbose);
-
+        [DllImport(Plugin)] private static extern void VRT_ReleaseAllPrograms();
 
         private static bool? s_Available;
 
@@ -81,11 +81,19 @@ namespace VulkanRT
                     return false;
                 }
                 SetPipelineCachePath();
+                // This runs once per script domain. The previous one's programs were dropped without being released.
+                VRT_ReleaseAllPrograms();
+                VulkanRTCollector.Start();
 
                 return true;
             }
-            catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException)
+            catch (DllNotFoundException)
             {
+                return false;
+            }
+            catch (EntryPointNotFoundException e)
+            {
+                Debug.LogWarning($"VulkanRT: ray tracing is off because the loaded native plugin is older than the scripts. Restart the editor. ({e.Message})");
                 return false;
             }
         }

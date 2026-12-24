@@ -366,6 +366,10 @@ VKAPI_ATTR VkResult VKAPI_CALL HookCreateComputePipelines(VkDevice, VkPipelineCa
 VKAPI_ATTR VkResult VKAPI_CALL HookCreatePipelineLayout(VkDevice, const VkPipelineLayoutCreateInfo*, const VkAllocationCallbacks*, VkPipelineLayout*);
 VKAPI_ATTR VkResult VKAPI_CALL HookCreateDescriptorSetLayout(VkDevice, const VkDescriptorSetLayoutCreateInfo*, const VkAllocationCallbacks*,
     VkDescriptorSetLayout*);
+VKAPI_ATTR void VKAPI_CALL HookDestroyShaderModule(VkDevice, VkShaderModule, const VkAllocationCallbacks*);
+VKAPI_ATTR void VKAPI_CALL HookDestroyPipeline(VkDevice, VkPipeline, const VkAllocationCallbacks*);
+VKAPI_ATTR void VKAPI_CALL HookDestroyPipelineLayout(VkDevice, VkPipelineLayout, const VkAllocationCallbacks*);
+VKAPI_ATTR void VKAPI_CALL HookDestroyDescriptorSetLayout(VkDevice, VkDescriptorSetLayout, const VkAllocationCallbacks*);
 VKAPI_ATTR void VKAPI_CALL HookCmdBindPipeline(VkCommandBuffer, VkPipelineBindPoint, VkPipeline);
 VKAPI_ATTR void VKAPI_CALL HookCmdDispatch(VkCommandBuffer, uint32_t, uint32_t, uint32_t);
 VKAPI_ATTR void VKAPI_CALL HookCmdBindDescriptorSets(VkCommandBuffer, VkPipelineBindPoint, VkPipelineLayout, uint32_t, uint32_t,
@@ -377,6 +381,10 @@ PFN_vkVoidFunction Override(const char* name)
     if (!strcmp(name, "vkCreateComputePipelines")) return (PFN_vkVoidFunction)HookCreateComputePipelines;
     if (!strcmp(name, "vkCreatePipelineLayout")) return (PFN_vkVoidFunction)HookCreatePipelineLayout;
     if (!strcmp(name, "vkCreateDescriptorSetLayout")) return (PFN_vkVoidFunction)HookCreateDescriptorSetLayout;
+    if (!strcmp(name, "vkDestroyShaderModule")) return (PFN_vkVoidFunction)HookDestroyShaderModule;
+    if (!strcmp(name, "vkDestroyPipeline")) return (PFN_vkVoidFunction)HookDestroyPipeline;
+    if (!strcmp(name, "vkDestroyPipelineLayout")) return (PFN_vkVoidFunction)HookDestroyPipelineLayout;
+    if (!strcmp(name, "vkDestroyDescriptorSetLayout")) return (PFN_vkVoidFunction)HookDestroyDescriptorSetLayout;
     if (!strcmp(name, "vkCmdBindPipeline")) return (PFN_vkVoidFunction)HookCmdBindPipeline;
     if (!strcmp(name, "vkCmdDispatch")) return (PFN_vkVoidFunction)HookCmdDispatch;
     if (!strcmp(name, "vkCmdBindDescriptorSets")) return (PFN_vkVoidFunction)HookCmdBindDescriptorSets;
@@ -420,7 +428,7 @@ PFN_vkGetInstanceProcAddr UNITY_INTERFACE_API InitCallback(PFN_vkGetInstanceProc
     X(vkCmdPushConstants) X(vkCmdDispatch) X(vkCmdPipelineBarrier) X(vkCreateAccelerationStructureKHR) \
     X(vkGetAccelerationStructureBuildSizesKHR) X(vkCmdBuildAccelerationStructuresKHR) X(vkGetAccelerationStructureDeviceAddressKHR) \
     X(vkDestroyShaderModule) X(vkCreatePipelineCache) X(vkGetPipelineCacheData) \
-    X(vkDestroyAccelerationStructureKHR) X(vkFreeMemory)
+    X(vkDestroyAccelerationStructureKHR) X(vkFreeMemory) X(vkDestroyImageView) X(vkDestroyPipeline) X(vkDestroyPipelineLayout)
 #define RT_PIPELINE_FUNCTIONS(X) X(vkCreateRayTracingPipelinesKHR) X(vkGetRayTracingShaderGroupHandlesKHR) X(vkCmdTraceRaysKHR)
 #define OMM_FUNCTIONS(X) X(vkCreateMicromapEXT) X(vkDestroyMicromapEXT) X(vkCmdBuildMicromapsEXT) X(vkGetMicromapBuildSizesEXT)
 #define DECLARE(n) PFN_##n n;
@@ -429,8 +437,7 @@ RT_PIPELINE_FUNCTIONS(DECLARE)
 OMM_FUNCTIONS(DECLARE)
 VkPhysicalDeviceRayTracingPipelinePropertiesKHR g_RtProps{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR};
 
-// Programs are recreated on every domain reload, and building the path tracer's pipelines takes seconds, so pipelines go through a cache
-// that is kept on disk. Render thread only.
+// Building the path tracer's pipelines takes seconds, so they go through a cache that is kept on disk. Render thread only.
 std::string g_PipelineCachePath;
 VkPipelineCache g_PipelineCache;
 
@@ -507,6 +514,14 @@ VkDeviceAddress AddressOf(VkBuffer b)
     return vkGetBufferDeviceAddress(g_Device, &info);
 }
 
+void DestroyBuffer(Buffer& b)
+{
+    if (b.buffer) vkDestroyBuffer(g_Device, b.buffer, nullptr);
+    if (b.memory) vkFreeMemory(g_Device, b.memory, nullptr);
+    b = {};
+}
+
+// Leaves out empty on failure.
 bool MakeBuffer(VkDeviceSize size, VkBufferUsageFlags usage, bool host, Buffer& out)
 {
     VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
@@ -519,10 +534,10 @@ bool MakeBuffer(VkDeviceSize size, VkBufferUsageFlags usage, bool host, Buffer& 
     uint32_t type = UINT32_MAX;
     for (uint32_t i = 0; i < g_MemoryProps.memoryTypeCount && type == UINT32_MAX; i++)
         if ((req.memoryTypeBits & (1u << i)) && (g_MemoryProps.memoryTypes[i].propertyFlags & want) == want) type = i;
-    if (type == UINT32_MAX) return false;
+    if (type == UINT32_MAX) { DestroyBuffer(out); return false; }
     VkMemoryAllocateFlagsInfo flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, nullptr, VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT};
     VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &flags, req.size, type};
-    if (realAllocateMemory(g_Device, &ai, nullptr, &out.memory) != VK_SUCCESS) return false;
+    if (realAllocateMemory(g_Device, &ai, nullptr, &out.memory) != VK_SUCCESS) { DestroyBuffer(out); return false; }
     vkBindBufferMemory(g_Device, out.buffer, out.memory, 0);
     if (host) vkMapMemory(g_Device, out.memory, 0, VK_WHOLE_SIZE, 0, &out.mapped);
     out.address = AddressOf(out.buffer);
@@ -536,7 +551,7 @@ bool MakeAccel(VkDeviceSize size, VkAccelerationStructureTypeKHR type, Accel& ou
     ci.buffer = out.storage.buffer;
     ci.size = size;
     ci.type = type;
-    if (vkCreateAccelerationStructureKHR(g_Device, &ci, nullptr, &out.handle) != VK_SUCCESS) return false;
+    if (vkCreateAccelerationStructureKHR(g_Device, &ci, nullptr, &out.handle) != VK_SUCCESS) { DestroyBuffer(out.storage); return false; }
     VkAccelerationStructureDeviceAddressInfoKHR ai{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR, nullptr, out.handle};
     out.address = vkGetAccelerationStructureDeviceAddressKHR(g_Device, &ai);
     return true;
@@ -621,21 +636,56 @@ constexpr uint32_t kRefitsPerRebuild = 32;
 std::unordered_map<uint64_t, Blas> g_Blas;
 // Builds a BLAS may go unused before it's destroyed. Scenes of different cameras alternate, so more than a few.
 constexpr uint64_t kBlasKeepBuilds = 32;
-// Freed once Unity's safe frame reaches the frame they were last used in.
-struct Garbage { uint64_t frame; Buffer buffer; VkAccelerationStructureKHR accel; };
+// Read by the main thread, to know whether a collection has anything to do and for VRT_GetResourceCounts.
+std::atomic<int> g_GarbageCount, g_BlasCount, g_ViewCount, g_SwapCount;
+// Rendered frames since the last scene or trace. After kBlasIdleFrames of them all bottom-level structures are freed.
+std::atomic<int> g_IdleFrames;
+constexpr int kBlasIdleFrames = 300;
+// Freed once Unity's safe frame reaches the frame they were last used in. Render thread only.
+struct Garbage
+{
+    uint64_t frame;
+    Buffer buffer;
+    VkAccelerationStructureKHR accel = VK_NULL_HANDLE;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+};
 std::vector<Garbage> g_Garbage;
+// Garbage from code that doesn't know the current frame, on any thread. It gets its frame at the next collection.
+std::mutex g_RetireLock;
+std::vector<Garbage> g_Retired;
+
+void Retire(const Garbage& g)
+{
+    std::lock_guard lock(g_RetireLock);
+    g_Retired.push_back(g);
+}
 
 void CollectGarbage(const UnityVulkanRecordingState& rs)
 {
+    {
+        std::lock_guard lock(g_RetireLock);
+        for (Garbage& g : g_Retired)
+        {
+            g.frame = rs.currentFrameNumber;
+            g_Garbage.push_back(g);
+        }
+        g_Retired.clear();
+    }
     for (size_t i = 0; i < g_Garbage.size();)
     {
         Garbage& g = g_Garbage[i];
         if (g.frame > rs.safeFrameNumber) { i++; continue; }
         if (g.accel) vkDestroyAccelerationStructureKHR(g_Device, g.accel, nullptr);
-        if (g.buffer.buffer) { vkDestroyBuffer(g_Device, g.buffer.buffer, nullptr); vkFreeMemory(g_Device, g.buffer.memory, nullptr); }
+        if (g.pipeline) vkDestroyPipeline(g_Device, g.pipeline, nullptr);
+        if (g.layout) vkDestroyPipelineLayout(g_Device, g.layout, nullptr);
+        if (g.view) vkDestroyImageView(g_Device, g.view, nullptr);
+        DestroyBuffer(g.buffer);
         g = g_Garbage.back();
         g_Garbage.pop_back();
     }
+    g_GarbageCount = (int)g_Garbage.size();
 }
 
 // Sync marks: the caller takes a mark on the main thread once it stops using something, and the mark has passed when the GPU has
@@ -657,13 +707,36 @@ void UpdateSync(const UnityVulkanRecordingState& rs)
         g_SyncResolved.pop_front();
     }
 }
-std::unordered_map<uint64_t, VkImageView> g_Views;
+// The view behind each texture slot of the resource table. Render thread only.
+std::unordered_map<int, VkImageView> g_SlotViews;
+
+void RetireSlotView(int slot)
+{
+    auto it = g_SlotViews.find(slot);
+    if (it == g_SlotViews.end()) return;
+    Garbage g{};
+    g.view = it->second;
+    Retire(g);
+    g_SlotViews.erase(it);
+    g_ViewCount = (int)g_SlotViews.size();
+}
 
 VkShaderStageFlags Stages() { return VK_SHADER_STAGE_COMPUTE_BIT | (g_RtPipeline ? kRtStages : 0); }
 
+bool CreateResources();
+
+// A failure isn't retried: every build would allocate again and leak what the failed attempt had made.
 bool EnsureResources()
 {
+    static bool failed;
     if (g_ResourcesReady) return true;
+    if (failed) return false;
+    failed = !CreateResources();
+    return !failed;
+}
+
+bool CreateResources()
+{
     VkDescriptorPoolSize sizes[2] = {{VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, kSlots}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, kSlots}};
     VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, kSlots, 2, sizes};
     VkDescriptorPool pool;
@@ -775,6 +848,24 @@ uint64_t g_NextMicromap = 1;
 // Render thread only: released arrays wait until the GPU is past the frames that may still trace BLASes built with them.
 std::vector<std::pair<uint64_t, std::shared_ptr<MicromapArray>>> g_OmmRetired;
 
+std::atomic<int> g_OmmRetiredCount;
+
+void CollectMicromaps(const UnityVulkanRecordingState& rs, const std::vector<std::shared_ptr<MicromapArray>>& released)
+{
+    for (auto& a : released) g_OmmRetired.push_back({rs.currentFrameNumber, a});
+    for (size_t i = 0; i < g_OmmRetired.size();)
+    {
+        if (g_OmmRetired[i].first > rs.safeFrameNumber) { i++; continue; }
+        MicromapArray& a = *g_OmmRetired[i].second;
+        if (a.handle) vkDestroyMicromapEXT(g_Device, a.handle, nullptr);
+        a.handle = VK_NULL_HANDLE;
+        DestroyBuffer(a.storage);
+        g_OmmRetired[i] = std::move(g_OmmRetired.back());
+        g_OmmRetired.pop_back();
+    }
+    g_OmmRetiredCount = (int)g_OmmRetired.size();
+}
+
 void OnOmm(int, void*)
 {
     if (!g_Omm || !(g_Status & S_DeviceReady) || !EnsureResources()) return;
@@ -802,18 +893,7 @@ void OnOmm(int, void*)
         g_OmmReleased.insert(g_OmmReleased.end(), released.begin(), released.end());
         return;
     }
-    for (auto& a : released) g_OmmRetired.push_back({rs.currentFrameNumber, a});
-    for (size_t i = 0; i < g_OmmRetired.size();)
-    {
-        if (g_OmmRetired[i].first > rs.safeFrameNumber) { i++; continue; }
-        MicromapArray& a = *g_OmmRetired[i].second;
-        if (a.handle) vkDestroyMicromapEXT(g_Device, a.handle, nullptr);
-        if (a.storage.buffer) { vkDestroyBuffer(g_Device, a.storage.buffer, nullptr); vkFreeMemory(g_Device, a.storage.memory, nullptr); }
-        a.handle = VK_NULL_HANDLE;
-        a.storage = {};
-        g_OmmRetired[i] = std::move(g_OmmRetired.back());
-        g_OmmRetired.pop_back();
-    }
+    CollectMicromaps(rs, released);
     int built = 0;
     for (Input& in : inputs)
     {
@@ -830,13 +910,20 @@ void OnOmm(int, void*)
         Buffer scratch;
         if (!MakeBuffer(size.micromapSize, VK_BUFFER_USAGE_MICROMAP_STORAGE_BIT_EXT, false, a.storage) ||
             !MakeBuffer(size.buildScratchSize + g_ScratchAlignment, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false, scratch))
-        { Log(true, "Micromap: allocation failed"); a.failed = true; continue; }
+        { Log(true, "Micromap: allocation failed"); a.failed = true; DestroyBuffer(a.storage); continue; }
         VkMicromapCreateInfoEXT ci{VK_STRUCTURE_TYPE_MICROMAP_CREATE_INFO_EXT};
         ci.buffer = a.storage.buffer;
         ci.size = size.micromapSize;
         ci.type = VK_MICROMAP_TYPE_OPACITY_MICROMAP_EXT;
-        if (vkCreateMicromapEXT(g_Device, &ci, nullptr, &a.handle) != VK_SUCCESS) { Log(true, "Micromap: creation failed"); a.failed = true; continue; }
-        g_Garbage.push_back({rs.currentFrameNumber, scratch, VK_NULL_HANDLE});
+        if (vkCreateMicromapEXT(g_Device, &ci, nullptr, &a.handle) != VK_SUCCESS)
+        {
+            Log(true, "Micromap: creation failed");
+            a.failed = true;
+            DestroyBuffer(a.storage);
+            DestroyBuffer(scratch);
+            continue;
+        }
+        g_Garbage.push_back({rs.currentFrameNumber, scratch});
         bi.dstMicromap = a.handle;
         bi.data.deviceAddress = AddressOf(in.data.buffer);
         bi.triangleArray.deviceAddress = AddressOf(in.descs.buffer);
@@ -870,6 +957,14 @@ struct PendingTable
 };
 
 int g_BuildLogs;
+
+void CollectPrograms(const UnityVulkanRecordingState& rs); // below, with the programs
+
+void DropBlas(const UnityVulkanRecordingState& rs, const Blas& blas)
+{
+    g_Garbage.push_back({rs.currentFrameNumber, blas.accel.storage, blas.accel.handle});
+    if (blas.scratch.buffer) g_Garbage.push_back({rs.currentFrameNumber, blas.scratch});
+}
 
 // Builds new BLASes and this frame's TLAS from the scene recorded with the event, and applies the table writes made before it.
 void BuildScene(uint32_t sceneId)
@@ -943,6 +1038,7 @@ void BuildScene(uint32_t sceneId)
     for (const TableWrite& w : writes)
     {
         g_LiveBuffers.erase(w.slot);
+        if (w.kind != 1) RetireSlotView(w.slot);
         if (w.kind == 3) continue;
         PendingTable t{w};
         if (w.kind == 0 && !g_Vk->AccessTexture(w.resource, UnityVulkanWholeImage, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
@@ -972,17 +1068,16 @@ void BuildScene(uint32_t sceneId)
         VkDescriptorBufferInfo bufferInfo{};
         if (t.write.kind == 0)
         {
-            uint64_t viewKey = Mix((uint64_t)t.image.image, t.image.format);
-            VkImageView& view = g_Views[viewKey];
-            if (!view)
-            {
-                VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-                vi.image = t.image.image;
-                vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
-                vi.format = t.image.format;
-                vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, 1};
-                if (vkCreateImageView(g_Device, &vi, nullptr, &view) != VK_SUCCESS) { Log(true, "Table slot %d: view failed", t.write.slot); continue; }
-            }
+            VkImageView view = VK_NULL_HANDLE;
+            VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+            vi.image = t.image.image;
+            vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            vi.format = t.image.format;
+            vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, 1};
+            if (vkCreateImageView(g_Device, &vi, nullptr, &view) != VK_SUCCESS) { Log(true, "Table slot %d: view failed", t.write.slot); continue; }
+            RetireSlotView(t.write.slot);
+            g_SlotViews[t.write.slot] = view;
+            g_ViewCount = (int)g_SlotViews.size();
             imageInfo = {VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             w.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
             w.pImageInfo = &imageInfo;
@@ -1001,6 +1096,7 @@ void BuildScene(uint32_t sceneId)
     { Log(true, "No Unity command buffer"); return; }
     VkCommandBuffer cmd = rs.commandBuffer;
     UpdateSync(rs);
+    CollectPrograms(rs);
     CollectGarbage(rs);
     if (g_BuildLogs++ < 3)
         Log(false, "Build: %zu meshes (%zu new), %zu instances, %zu table writes", scene.meshes.size(), pending.size(), scene.instances.size(), table.size());
@@ -1074,7 +1170,7 @@ void BuildScene(uint32_t sceneId)
             if (existing != g_Blas.end() && (existing->second.size < size.accelerationStructureSize || existing->second.scratchSize < scratchSize))
             {
                 g_Garbage.push_back({rs.currentFrameNumber, existing->second.accel.storage, existing->second.accel.handle});
-                g_Garbage.push_back({rs.currentFrameNumber, existing->second.scratch, VK_NULL_HANDLE});
+                g_Garbage.push_back({rs.currentFrameNumber, existing->second.scratch});
                 g_Blas.erase(existing);
                 existing = g_Blas.end();
             }
@@ -1086,7 +1182,11 @@ void BuildScene(uint32_t sceneId)
                 created.scratchSize = scratchSize;
                 if (!MakeAccel(created.size, VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, created.accel) ||
                     !MakeBuffer(scratchSize, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false, created.scratch))
-                { Log(true, "BLAS allocation failed"); return; }
+                {
+                    Log(true, "BLAS allocation failed");
+                    g_Garbage.push_back({rs.currentFrameNumber, created.accel.storage, created.accel.handle});
+                    return;
+                }
                 existing = g_Blas.emplace(p.key, created).first;
                 existing->second.refits = kRefitsPerRebuild; // nothing to refit yet
                 Log(false, "Built deforming BLAS: %u geometries, %u triangles (%llu bytes)", m.geometryCount, total,
@@ -1108,8 +1208,12 @@ void BuildScene(uint32_t sceneId)
         Buffer scratch;
         if (!MakeAccel(size.accelerationStructureSize, VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, blas) ||
             !MakeBuffer(size.buildScratchSize + g_ScratchAlignment, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false, scratch))
-        { Log(true, "BLAS allocation failed"); return; }
-        g_Garbage.push_back({rs.currentFrameNumber, scratch, VK_NULL_HANDLE});
+        {
+            Log(true, "BLAS allocation failed");
+            g_Garbage.push_back({rs.currentFrameNumber, blas.storage, blas.handle});
+            return;
+        }
+        g_Garbage.push_back({rs.currentFrameNumber, scratch});
         b.dstAccelerationStructure = blas.handle;
         b.scratchData.deviceAddress = AlignUp(scratch.address, g_ScratchAlignment);
         vkCmdBuildAccelerationStructuresKHR(cmd, 1, &b, &rangePointer);
@@ -1165,10 +1269,10 @@ void BuildScene(uint32_t sceneId)
     for (auto it = g_Blas.begin(); it != g_Blas.end();)
     {
         if (it->second.lastUsed + kBlasKeepBuilds >= g_Frame) { ++it; continue; }
-        g_Garbage.push_back({rs.currentFrameNumber, it->second.accel.storage, it->second.accel.handle});
-        if (it->second.scratch.buffer) g_Garbage.push_back({rs.currentFrameNumber, it->second.scratch, VK_NULL_HANDLE});
+        DropBlas(rs, it->second);
         it = g_Blas.erase(it);
     }
+    g_BlasCount = (int)g_Blas.size();
 }
 
 void UNITY_INTERFACE_API OnBuild(int, void* data) { BuildScene((uint32_t)reinterpret_cast<uintptr_t>(data)); }
@@ -1213,9 +1317,17 @@ struct Program
     // Names of the plugin-bound dispatch size cbuffer, texture table and buffer table in the program's SPIR-V.
     std::string bindingNames[3] = {"VulkanRTDispatch", "_VulkanRTTextures", "_VulkanRTBuffers"};
     std::vector<Module> callables;
-    std::unordered_map<VkPipeline, Swap> swaps;    // keyed by Unity's carrier pipeline
+    // Keyed by Unity's carrier pipeline, and dropped when Unity destroys it: the driver reuses handles. swapLock guards swaps and is held
+    // while one is built, so never take it while holding g_Track (building logs errors under g_Track).
+    std::mutex swapLock;
+    std::unordered_map<VkPipeline, Swap> swaps;
     std::unordered_map<VkPipeline, bool> carriers; // whether a pipeline declares every binding the program needs
     uint64_t dispatches = 0;
+    // C# objects using the program, and the frame it was first seen without any (0: not seen yet).
+    int references = 0;
+    uint64_t idleSince = 0;
+    // Set when an idle program is taken into use again: failed swaps get another try, as they would with a new program.
+    std::atomic<bool> retryFailed{false};
 };
 
 std::mutex g_Track;
@@ -1242,11 +1354,60 @@ std::atomic<uint64_t> g_Counters[6]; // arms, dispatch hook calls, dispatches wh
 std::atomic<int> g_MismatchLogs;
 std::unordered_map<uintptr_t, std::shared_ptr<Program>> g_Programs;
 uintptr_t g_NextProgram = 1;
+// Programs without users that are kept with their pipelines. URP recreates its passes after every change to its asset, and scripts after
+// every domain reload, both with the same programs; a rebuilt pipeline costs seconds.
+constexpr size_t kIdlePrograms = 8;
+// Arms recorded before a program lost its last user may still run this many frames later.
+constexpr uint64_t kIdleFrames = 4;
+
+void RetireSwap(const Swap& swap)
+{
+    Garbage g{};
+    g.buffer = swap.sbt;
+    g.pipeline = swap.pipeline;
+    g.layout = swap.layout;
+    Retire(g);
+    g_SwapCount--;
+}
+
+// Frees the programs that have been idle the longest beyond kIdlePrograms.
+void CollectPrograms(const UnityVulkanRecordingState& rs)
+{
+    std::vector<std::shared_ptr<Program>> evicted;
+    {
+        std::lock_guard lock(g_Track);
+        std::vector<std::pair<uint64_t, uintptr_t>> idle;
+        for (auto& [handle, program] : g_Programs)
+        {
+            if (program->references > 0) continue;
+            if (!program->idleSince) program->idleSince = rs.currentFrameNumber;
+            idle.push_back({program->idleSince, handle});
+        }
+        if (idle.size() <= kIdlePrograms) return;
+        std::sort(idle.begin(), idle.end());
+        for (size_t i = 0; i < idle.size() - kIdlePrograms; i++)
+        {
+            if (idle[i].first + kIdleFrames > rs.currentFrameNumber) break;
+            evicted.push_back(g_Programs[idle[i].second]);
+            g_Programs.erase(idle[i].second);
+        }
+    }
+    for (auto& program : evicted)
+    {
+        std::lock_guard lock(program->swapLock);
+        for (auto& [carrier, swap] : program->swaps) RetireSwap(swap);
+        program->swaps.clear();
+    }
+}
 
 PFN_vkCreateShaderModule realCreateShaderModule;
 PFN_vkCreateComputePipelines realCreateComputePipelines;
 PFN_vkCreatePipelineLayout realCreatePipelineLayout;
 PFN_vkCreateDescriptorSetLayout realCreateDescriptorSetLayout;
+PFN_vkDestroyShaderModule realDestroyShaderModule;
+PFN_vkDestroyPipeline realDestroyPipeline;
+PFN_vkDestroyPipelineLayout realDestroyPipelineLayout;
+PFN_vkDestroyDescriptorSetLayout realDestroyDescriptorSetLayout;
 PFN_vkCmdBindPipeline realCmdBindPipeline;
 PFN_vkCmdDispatch realCmdDispatch;
 PFN_vkCmdBindDescriptorSets realCmdBindDescriptorSets;
@@ -1534,7 +1695,7 @@ bool BuildSwap(Program& program, VkPipeline carrier, Swap& swap)
         }
     }
     if (!info.spirv) { Fail(program, "Carrier pipeline %p has no captured SPIR-V", (void*)carrier); return false; }
-    if (layout.sets.empty() && info.layout) Log(false, "Carrier layout %p has no captured set layouts", (void*)info.layout);
+    if (layout.sets.empty() && info.layout) { Fail(program, "Carrier layout %p has no captured set layouts", (void*)info.layout); return false; }
     Log(false, "Carrier pipeline %p: entry '%s', %zu sets, %zu push ranges\n%s", (void*)carrier, info.entry.c_str(), layout.sets.size(),
         layout.push.size(), sets.c_str());
 
@@ -1561,17 +1722,38 @@ bool BuildSwap(Program& program, VkPipeline carrier, Swap& swap)
     cp.layout = swap.layout;
     // Not through the pipeline cache: compute swaps build fast, and a swap built from it once ran the previous program's code (unconfirmed).
     VkResult r = vkCreateComputePipelines(g_Device, VK_NULL_HANDLE, 1, &cp, nullptr, &swap.pipeline);
+    vkDestroyShaderModule(g_Device, module, nullptr);
     if (r != VK_SUCCESS) { Fail(program, "Swap pipeline creation failed (%d)", r); return false; }
     Log(false, "Swap pipeline ready for carrier %p (plugin sets %u and %u)", (void*)carrier, swap.extraSet, swap.extraSet + 1);
     return true;
 }
 
+// Finds or builds the program's pipeline for a carrier. By value, because the map may change once the lock is released.
+bool GetSwap(Program& program, VkPipeline carrier, Swap& out)
+{
+    std::lock_guard lock(program.swapLock);
+    if (program.retryFailed.exchange(false))
+        for (auto it = program.swaps.begin(); it != program.swaps.end();)
+        {
+            if (!it->second.failed) { ++it; continue; }
+            RetireSwap(it->second);
+            it = program.swaps.erase(it);
+        }
+    auto [it, added] = program.swaps.try_emplace(carrier);
+    if (added)
+    {
+        g_SwapCount++;
+        it->second.failed = !BuildSwap(program, carrier, it->second);
+    }
+    out = it->second;
+    return !out.failed;
+}
+
 bool SwapDispatch(VkCommandBuffer cmd, Program& program, VkPipeline carrier, uint32_t width, uint32_t height, uint32_t x, uint32_t y, uint32_t z)
 {
     if (!g_CurrentExtra) { Fail(program, "No TLAS has been built yet"); return false; }
-    Swap& swap = program.swaps[carrier];
-    if (swap.failed) return false;
-    if (!swap.pipeline && !BuildSwap(program, carrier, swap)) { swap.failed = true; return false; }
+    Swap swap;
+    if (!GetSwap(program, carrier, swap)) return false;
     uint32_t ring = g_SizeIndex++ % kSizeRing;
     uint32_t* size = reinterpret_cast<uint32_t*>(static_cast<char*>(g_SizeRing.mapped) + ring * kSizeStride);
     // The carrier's thread group is 8x4.
@@ -1617,6 +1799,7 @@ bool SwapDispatch(VkCommandBuffer cmd, Program& program, VkPipeline carrier, uin
 
 void UNITY_INTERFACE_API OnArm(int, void* data)
 {
+    g_IdleFrames = 0;
     std::shared_ptr<Program> program;
     {
         std::lock_guard lock(g_Track);
@@ -1706,6 +1889,54 @@ VKAPI_ATTR VkResult VKAPI_CALL HookCreateDescriptorSetLayout(VkDevice d, const V
         g_SetLayouts[*out] = std::move(bindings);
     }
     return r;
+}
+
+// The driver reuses the handles of destroyed objects, so what was recorded about them goes with them.
+VKAPI_ATTR void VKAPI_CALL HookDestroyShaderModule(VkDevice d, VkShaderModule module, const VkAllocationCallbacks* a)
+{
+    {
+        std::lock_guard lock(g_Track);
+        g_ComputeModules.erase(module);
+    }
+    Real(realDestroyShaderModule, d, "vkDestroyShaderModule")(d, module, a);
+}
+
+VKAPI_ATTR void VKAPI_CALL HookDestroyPipeline(VkDevice d, VkPipeline pipeline, const VkAllocationCallbacks* a)
+{
+    std::vector<std::shared_ptr<Program>> programs;
+    {
+        std::lock_guard lock(g_Track);
+        if (g_Computes.erase(pipeline))
+            for (auto& [handle, program] : g_Programs)
+                if (program->carriers.erase(pipeline)) programs.push_back(program);
+    }
+    for (auto& program : programs)
+    {
+        std::lock_guard lock(program->swapLock);
+        auto it = program->swaps.find(pipeline);
+        if (it == program->swaps.end()) continue;
+        RetireSwap(it->second);
+        program->swaps.erase(it);
+    }
+    Real(realDestroyPipeline, d, "vkDestroyPipeline")(d, pipeline, a);
+}
+
+VKAPI_ATTR void VKAPI_CALL HookDestroyPipelineLayout(VkDevice d, VkPipelineLayout layout, const VkAllocationCallbacks* a)
+{
+    {
+        std::lock_guard lock(g_Track);
+        g_Layouts.erase(layout);
+    }
+    Real(realDestroyPipelineLayout, d, "vkDestroyPipelineLayout")(d, layout, a);
+}
+
+VKAPI_ATTR void VKAPI_CALL HookDestroyDescriptorSetLayout(VkDevice d, VkDescriptorSetLayout layout, const VkAllocationCallbacks* a)
+{
+    {
+        std::lock_guard lock(g_Track);
+        g_SetLayouts.erase(layout);
+    }
+    Real(realDestroyDescriptorSetLayout, d, "vkDestroyDescriptorSetLayout")(d, layout, a);
 }
 
 VKAPI_ATTR void VKAPI_CALL HookCmdBindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipeline pipeline)
@@ -1802,6 +2033,64 @@ VKAPI_ATTR void VKAPI_CALL HookCmdDispatch(VkCommandBuffer cmd, uint32_t x, uint
     Real(realCmdDispatch, g_Device, "vkCmdDispatch")(cmd, x, y, z);
 }
 
+// Frees what is no longer used. Builds collect too, but nothing builds while ray tracing is off, so C# also issues this as an event
+// whenever VRT_NeedsCollect says so.
+
+void UNITY_INTERFACE_API OnCollect(int, void*)
+{
+    UnityVulkanRecordingState rs{};
+    if (!(g_Status & S_DeviceReady) || !g_Vk->CommandRecordingState(&rs, kUnityVulkanGraphicsQueueAccess_DontCare)) return;
+    UpdateSync(rs);
+    if (g_IdleFrames > kBlasIdleFrames)
+    {
+        // The next build makes them again. Until then nothing may trace: the current scene still refers to them.
+        g_CurrentExtra = VK_NULL_HANDLE;
+        for (auto& [key, blas] : g_Blas) DropBlas(rs, blas);
+        g_Blas.clear();
+        g_BlasCount = 0;
+    }
+    std::vector<std::shared_ptr<MicromapArray>> released;
+    {
+        std::lock_guard lock(g_OmmLock);
+        // Arrays still waiting to be built are left to the micromap event.
+        if (g_OmmPending.empty()) released.swap(g_OmmReleased);
+    }
+    CollectMicromaps(rs, released);
+    CollectPrograms(rs);
+    CollectGarbage(rs);
+    vrt::NrdCollect(rs.safeFrameNumber, rs.currentFrameNumber);
+    vrt::RrCollect(rs.safeFrameNumber, rs.currentFrameNumber);
+}
+
+bool SameProgram(const Program& a, const Program& b)
+{
+    return a.entry == b.entry && a.spirv == b.spirv &&
+        std::equal(std::begin(a.bindingNames), std::end(a.bindingNames), std::begin(b.bindingNames)) &&
+        std::equal(a.callables.begin(), a.callables.end(), b.callables.begin(), b.callables.end(),
+            [](const Module& x, const Module& y) { return x.entry == y.entry && x.spirv == y.spirv; });
+}
+
+// Adds a use of the program, or of an existing one with the same content, and returns its handle.
+uintptr_t AcquireProgram(const std::shared_ptr<Program>& program)
+{
+    std::lock_guard lock(g_Track);
+    for (auto& [handle, existing] : g_Programs)
+    {
+        if (!SameProgram(*existing, *program)) continue;
+        if (existing->references++ == 0)
+        {
+            existing->idleSince = 0;
+            existing->error.clear();
+            existing->retryFailed = true;
+        }
+        return handle;
+    }
+    uintptr_t handle = g_NextProgram++;
+    program->references = 1;
+    g_Programs[handle] = program;
+    return handle;
+}
+
 void SetBindingNames(Program& program, const char* const* names)
 {
     for (int i = 0; names && i < 3; i++)
@@ -1842,7 +2131,7 @@ void UNITY_INTERFACE_API OnDeviceEvent(UnityGfxDeviceEventType type)
     VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &g_RtProps};
     ((PFN_vkGetPhysicalDeviceProperties2)realGIPA(g_Instance, "vkGetPhysicalDeviceProperties2"))(g_Phys, &props);
     g_ScratchAlignment = asProps.minAccelerationStructureScratchOffsetAlignment ? asProps.minAccelerationStructureScratchOffsetAlignment : 256;
-    g_BuildEventId = g_Gfx->ReserveEventIDRange(5);
+    g_BuildEventId = g_Gfx->ReserveEventIDRange(6);
     g_ArmEventId = g_BuildEventId + 1;
     UnityVulkanPluginEventConfig config{kUnityVulkanRenderPass_EnsureOutside, kUnityVulkanGraphicsQueueAccess_DontCare,
         kUnityVulkanEventConfigFlag_EnsurePreviousFrameSubmission | kUnityVulkanEventConfigFlag_ModifiesCommandBuffersState};
@@ -1855,6 +2144,7 @@ void UNITY_INTERFACE_API OnDeviceEvent(UnityGfxDeviceEventType type)
     g_Vk->ConfigureEvent(g_BuildEventId + 2, &config); // NRD
     g_Vk->ConfigureEvent(g_BuildEventId + 3, &config); // DLSS RR
     g_Vk->ConfigureEvent(g_BuildEventId + 4, &config); // opacity micromaps
+    g_Vk->ConfigureEvent(g_BuildEventId + 5, &config); // collection
 
     g_Context.unity = g_Vk;
     g_Context.instance = g_Instance;
@@ -1867,7 +2157,7 @@ void UNITY_INTERFACE_API OnDeviceEvent(UnityGfxDeviceEventType type)
     g_Context.deviceExtensions.clear();
     for (auto& e : g_DeviceExtensionNames) g_Context.deviceExtensions.push_back(e.c_str());
     g_Status |= S_DeviceReady;
-    Log(false, "Ray query device ready on %s (events %d..%d)", props.properties.deviceName, g_BuildEventId, g_BuildEventId + 4);
+    Log(false, "Ray query device ready on %s (events %d..%d)", props.properties.deviceName, g_BuildEventId, g_BuildEventId + 5);
     vrt::RrInit(realGIPA, realGDPA);
 }
 }
@@ -1925,6 +2215,7 @@ UNITY_INTERFACE_EXPORT void VRT_TableRetire(int slot)
 UNITY_INTERFACE_EXPORT uint32_t VRT_SetScene(const MeshDesc* meshes, int meshCount, const GeometryDesc* geometries, int geometryCount,
     const InstanceDesc* instances, int instanceCount)
 {
+    g_IdleFrames = 0;
     std::lock_guard lock(g_SceneLock);
     // Scenes whose build never ran (Unity dropped the command buffer) pile up otherwise.
     while (g_Scenes.size() >= 16) g_Scenes.erase(g_Scenes.begin());
@@ -1955,6 +2246,49 @@ UNITY_INTERFACE_EXPORT int VRT_GetArmEventId() { return g_ArmEventId; }
 UNITY_INTERFACE_EXPORT int VRT_GetDenoiseEventId() { return g_BuildEventId + 2; }
 UNITY_INTERFACE_EXPORT int VRT_GetRrEventId() { return g_BuildEventId + 3; }
 UNITY_INTERFACE_EXPORT UnityRenderingEventAndData VRT_GetArmCallback() { return OnArm; }
+
+UNITY_INTERFACE_EXPORT int VRT_GetCollectEventId() { return g_BuildEventId + 5; }
+UNITY_INTERFACE_EXPORT UnityRenderingEventAndData VRT_GetCollectCallback() { return OnCollect; }
+// Call once per rendered frame. True when a collection has something to free.
+UNITY_INTERFACE_EXPORT bool VRT_NeedsCollect()
+{
+    if (!(g_Status & S_DeviceReady)) return false;
+    bool idle = g_IdleFrames <= kBlasIdleFrames ? ++g_IdleFrames > kBlasIdleFrames : true;
+    if ((idle && g_BlasCount) || g_GarbageCount || g_OmmRetiredCount || vrt::NrdNeedsCollect() || vrt::RrNeedsCollect()) return true;
+    {
+        std::lock_guard lock(g_RetireLock);
+        if (!g_Retired.empty()) return true;
+    }
+    std::lock_guard lock(g_OmmLock);
+    return !g_OmmReleased.empty() && g_OmmPending.empty();
+}
+
+// What the plugin holds at the moment. Must match VulkanRTResourceCounts.cs.
+struct ResourceCounts
+{
+    int32_t programs, idlePrograms, pipelines, blases, tableViews, garbage, denoisers, rayReconstructions;
+    int32_t trackedShaderModules, trackedComputePipelines, trackedLayouts, trackedCommandBuffers;
+};
+UNITY_INTERFACE_EXPORT void VRT_GetResourceCounts(ResourceCounts* out)
+{
+    *out = {};
+    out->pipelines = g_SwapCount;
+    out->blases = g_BlasCount;
+    out->tableViews = g_ViewCount;
+    out->denoisers = vrt::NrdInstanceCount();
+    out->rayReconstructions = vrt::RrInstanceCount();
+    {
+        std::lock_guard lock(g_RetireLock);
+        out->garbage = g_GarbageCount + (int32_t)g_Retired.size();
+    }
+    std::lock_guard lock(g_Track);
+    out->programs = (int32_t)g_Programs.size();
+    for (auto& [handle, program] : g_Programs) out->idlePrograms += program->references == 0;
+    out->trackedShaderModules = (int32_t)g_ComputeModules.size();
+    out->trackedComputePipelines = (int32_t)g_Computes.size();
+    out->trackedLayouts = (int32_t)(g_Layouts.size() + g_SetLayouts.size());
+    out->trackedCommandBuffers = (int32_t)g_Bound.size();
+}
 
 UNITY_INTERFACE_EXPORT bool VRT_OmmSupported() { return g_Omm; }
 UNITY_INTERFACE_EXPORT int VRT_GetOmmEventId() { return g_BuildEventId + 4; }
@@ -2009,16 +2343,14 @@ UNITY_INTERFACE_EXPORT void VRT_SetPipelineCachePath(const char* path)
     g_PipelineCachePath = path ? path : "";
 }
 
+// Creating a program that already exists returns the existing one, with its pipelines.
 UNITY_INTERFACE_EXPORT uintptr_t VRT_CreateProgram(const uint32_t* code, int bytes, const char* entry, const char* const* bindingNames)
 {
     auto program = std::make_shared<Program>();
     SetBindingNames(*program, bindingNames);
     program->spirv.assign(code, code + bytes / 4);
     program->entry = entry;
-    std::lock_guard lock(g_Track);
-    uintptr_t handle = g_NextProgram++;
-    g_Programs[handle] = program;
-    return handle;
+    return AcquireProgram(program);
 }
 
 UNITY_INTERFACE_EXPORT uintptr_t VRT_CreateRayTracingProgram(const uint32_t* code, int bytes, const char* entry, int callableCount,
@@ -2030,10 +2362,22 @@ UNITY_INTERFACE_EXPORT uintptr_t VRT_CreateRayTracingProgram(const uint32_t* cod
     program->entry = entry;
     for (int i = 0; i < callableCount; i++)
         program->callables.push_back({Spirv(callables[i], callables[i] + sizes[i] / 4), entries[i]});
+    return AcquireProgram(program);
+}
+
+// Gives up one use of a program. It stays built for a while, in case the same program is created again.
+UNITY_INTERFACE_EXPORT void VRT_ReleaseProgram(uintptr_t handle)
+{
     std::lock_guard lock(g_Track);
-    uintptr_t handle = g_NextProgram++;
-    g_Programs[handle] = program;
-    return handle;
+    auto it = g_Programs.find(handle);
+    if (it != g_Programs.end() && it->second->references > 0) it->second->references--;
+}
+
+// For a new script domain: the old one's objects are gone without having released their programs.
+UNITY_INTERFACE_EXPORT void VRT_ReleaseAllPrograms()
+{
+    std::lock_guard lock(g_Track);
+    for (auto& [handle, program] : g_Programs) program->references = 0;
 }
 
 UNITY_INTERFACE_EXPORT uint64_t VRT_GetProgramDispatches(uintptr_t handle)
