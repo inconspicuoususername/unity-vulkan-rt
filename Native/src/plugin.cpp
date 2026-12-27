@@ -584,7 +584,7 @@ struct SceneDesc
     std::vector<GeometryDesc> geometries;
     std::vector<InstanceDesc> instances;
 };
-constexpr uint32_t kMaxInstances = 16384, kSlots = 4, kTableSize = 65536, kSizeRing = 256, kSizeStride = 256;
+constexpr uint32_t kMaxInstances = 16384, kTableSize = 65536, kSizeRing = 256, kSizeStride = 256;
 
 std::mutex g_SceneLock;
 // Each scene waits for the build event recorded with it. A build must not read a later scene or later table writes: the main thread
@@ -608,19 +608,34 @@ std::vector<TableWrite> g_TableWrites;
 struct LiveBuffer { void* resource; VkBuffer buffer; };
 std::unordered_map<int, LiveBuffer> g_LiveBuffers;
 
-struct Slot
+// The one TLAS, rebuilt in place by every build. Unity runs plugin events before it records the dispatches around them, so by the time a
+// trace is recorded, later builds may be too: a trace can't tell which build is its own. With one TLAS it doesn't have to. The GPU runs
+// builds and traces in the order Unity issued them, and the barriers around a build keep it apart from the traces on either side.
+struct TopLevel
 {
-    Accel tlas;
-    Buffer scratch, instances;
+    Accel accel;
+    Buffer scratch;
+    bool built = false; // false until the first build. After that it can always be traced: when its BLASes are freed, it's emptied first
+};
+// The CPU writes a build's instances when the build is recorded, long before the GPU reads them, so builds in flight can't share a buffer.
+struct InstanceBuffer
+{
+    Buffer buffer;
+    uint32_t capacity;
+    uint64_t frame; // last used in
 };
 
 VkDescriptorSetLayout g_ExtraLayout, g_TableLayout;
-VkDescriptorSet g_ExtraSets[kSlots], g_CurrentExtra, g_TableSet;
+VkDescriptorSet g_ExtraSet, g_TableSet;
 bool g_ResourcesReady;
-Slot g_Slots[kSlots];
+// Render thread only, like the builds and arms that use them.
+TopLevel g_Tlas;
+std::vector<InstanceBuffer> g_InstanceBuffers;
+// Frames an instance buffer may go unused before it's freed.
+constexpr uint64_t kInstanceBufferKeepFrames = 60;
 Buffer g_SizeRing;
 uint32_t g_SizeIndex;
-uint64_t g_Frame;
+uint64_t g_BuildCount;
 struct Blas
 {
     Accel accel;
@@ -723,6 +738,37 @@ void RetireSlotView(int slot)
 
 VkShaderStageFlags Stages() { return VK_SHADER_STAGE_COMPUTE_BIT | (g_RtPipeline ? kRtStages : 0); }
 
+// The pipeline stages that trace.
+VkPipelineStageFlags TraceStages()
+{
+    return VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | (g_RtPipeline ? VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR : 0);
+}
+
+// An instance buffer the GPU is done with, or a new one. Null if there's no memory for it. Frees the ones that went unused for a while.
+InstanceBuffer* TakeInstanceBuffer(uint32_t count, const UnityVulkanRecordingState& rs)
+{
+    for (size_t i = 0; i < g_InstanceBuffers.size();)
+    {
+        if (g_InstanceBuffers[i].frame + kInstanceBufferKeepFrames > rs.safeFrameNumber) { i++; continue; }
+        DestroyBuffer(g_InstanceBuffers[i].buffer);
+        g_InstanceBuffers[i] = g_InstanceBuffers.back();
+        g_InstanceBuffers.pop_back();
+    }
+    for (InstanceBuffer& b : g_InstanceBuffers)
+        if (b.frame <= rs.safeFrameNumber && b.capacity >= count)
+        {
+            b.frame = rs.currentFrameNumber;
+            return &b;
+        }
+    InstanceBuffer created{{}, 1024, rs.currentFrameNumber};
+    while (created.capacity < count) created.capacity *= 2;
+    if (!MakeBuffer(sizeof(VkAccelerationStructureInstanceKHR) * created.capacity,
+            VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR, true, created.buffer))
+        return nullptr;
+    g_InstanceBuffers.push_back(created);
+    return &g_InstanceBuffers.back();
+}
+
 bool CreateResources();
 
 // A failure isn't retried: every build would allocate again and leak what the failed attempt had made.
@@ -737,11 +783,11 @@ bool EnsureResources()
 
 bool CreateResources()
 {
-    VkDescriptorPoolSize sizes[2] = {{VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, kSlots}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, kSlots}};
-    VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, kSlots, 2, sizes};
+    VkDescriptorPoolSize sizes[2] = {{VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1}};
+    VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 1, 2, sizes};
     VkDescriptorPool pool;
     vkCreateDescriptorPool(g_Device, &dp, nullptr, &pool);
-    // Per frame: the TLAS and the dispatch size (a dynamic uniform buffer into a ring, so each swapped dispatch gets its own).
+    // The TLAS and the dispatch size (a dynamic uniform buffer into a ring, so each swapped dispatch gets its own).
     VkDescriptorSetLayoutBinding extraBindings[2] = {
         {0, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, Stages()},
         {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, Stages()}};
@@ -777,20 +823,18 @@ bool CreateResources()
     VkAccelerationStructureBuildSizesInfoKHR size{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
     uint32_t max = kMaxInstances;
     vkGetAccelerationStructureBuildSizesKHR(g_Device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &build, &max, &size);
-    for (uint32_t i = 0; i < kSlots; i++)
-    {
-        Slot& s = g_Slots[i];
-        VkDescriptorSetAllocateInfo ei{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, pool, 1, &g_ExtraLayout};
-        if (vkAllocateDescriptorSets(g_Device, &ei, &g_ExtraSets[i]) != VK_SUCCESS ||
-            !MakeAccel(size.accelerationStructureSize, VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR, s.tlas) ||
-            !MakeBuffer(size.buildScratchSize + g_ScratchAlignment, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false, s.scratch) ||
-            !MakeBuffer(sizeof(VkAccelerationStructureInstanceKHR) * kMaxInstances,
-                VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR, true, s.instances))
-        { Log(true, "TLAS slot allocation failed"); return false; }
-        VkDescriptorBufferInfo ring{g_SizeRing.buffer, 0, 16};
-        VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_ExtraSets[i], 1, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, nullptr, &ring};
-        vkUpdateDescriptorSets(g_Device, 1, &w, 0, nullptr);
-    }
+    VkDescriptorSetAllocateInfo ei{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, pool, 1, &g_ExtraLayout};
+    if (vkAllocateDescriptorSets(g_Device, &ei, &g_ExtraSet) != VK_SUCCESS ||
+        !MakeAccel(size.accelerationStructureSize, VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR, g_Tlas.accel) ||
+        !MakeBuffer(size.buildScratchSize + g_ScratchAlignment, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false, g_Tlas.scratch))
+    { Log(true, "TLAS allocation failed"); return false; }
+    // Written once: a set can't be updated while recorded command buffers use it.
+    VkWriteDescriptorSetAccelerationStructureKHR tlas{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR, nullptr, 1, &g_Tlas.accel.handle};
+    VkDescriptorBufferInfo ring{g_SizeRing.buffer, 0, 16};
+    VkWriteDescriptorSet extra[2] = {
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, &tlas, g_ExtraSet, 0, 0, 1, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_ExtraSet, 1, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, nullptr, &ring}};
+    vkUpdateDescriptorSets(g_Device, 2, extra, 0, nullptr);
     g_ResourcesReady = true;
     g_Status |= S_PipelineReady;
     Log(false, "Ray tracing resources ready (TLAS %llu bytes for %u instances, scratch %llu, table %u)", (unsigned long long)size.accelerationStructureSize,
@@ -802,6 +846,38 @@ void Barrier(VkCommandBuffer cmd, VkPipelineStageFlags src, VkAccessFlags srcAcc
 {
     VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, srcAccess, dstAccess};
     vkCmdPipelineBarrier(cmd, src, dst, 0, 1, &b, 0, nullptr, 0, nullptr);
+}
+
+// Keeps the builds after it apart from earlier traces, also those of frames in flight, that may still read what the builds write (the
+// TLAS and refitted BLASes), and from earlier builds that used the same scratch memory.
+void BarrierBeforeBuilds(VkCommandBuffer cmd)
+{
+    constexpr VkAccessFlags access = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+    Barrier(cmd, TraceStages() | VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, access,
+        VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, access);
+}
+
+// Rebuilds the TLAS from the first count instances of a buffer. Later traces see it.
+void BuildTopLevel(VkCommandBuffer cmd, const InstanceBuffer& instances, uint32_t count)
+{
+    VkAccelerationStructureGeometryKHR geometry{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
+    geometry.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
+    geometry.geometry.instances = {VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR};
+    geometry.geometry.instances.data.deviceAddress = instances.buffer.address;
+    VkAccelerationStructureBuildGeometryInfoKHR build{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
+    build.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
+    build.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+    build.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+    build.geometryCount = 1;
+    build.pGeometries = &geometry;
+    build.dstAccelerationStructure = g_Tlas.accel.handle;
+    build.scratchData.deviceAddress = AlignUp(g_Tlas.scratch.address, g_ScratchAlignment);
+    VkAccelerationStructureBuildRangeInfoKHR range{count, 0, 0, 0};
+    const VkAccelerationStructureBuildRangeInfoKHR* ranges = &range;
+    vkCmdBuildAccelerationStructuresKHR(cmd, 1, &build, &ranges);
+    Barrier(cmd, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+        TraceStages(), VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR);
+    g_Tlas.built = true;
 }
 
 uint64_t Mix(uint64_t h, uint64_t v) { return (h ^ v) * 0x100000001b3ull; }
@@ -966,7 +1042,21 @@ void DropBlas(const UnityVulkanRecordingState& rs, const Blas& blas)
     if (blas.scratch.buffer) g_Garbage.push_back({rs.currentFrameNumber, blas.scratch});
 }
 
-// Builds new BLASes and this frame's TLAS from the scene recorded with the event, and applies the table writes made before it.
+// Frees every BLAS; the next build makes the ones it needs again. The TLAS is emptied first. A trace that reaches a TLAS whose BLASes are
+// gone hangs the GPU, and programs may run before the next build (the micromap bake does).
+void DropAllBlases(const UnityVulkanRecordingState& rs)
+{
+    if (g_Blas.empty() || !rs.commandBuffer) return;
+    InstanceBuffer* none = TakeInstanceBuffer(0, rs);
+    if (!none) return; // the next collection tries again
+    BarrierBeforeBuilds(rs.commandBuffer);
+    BuildTopLevel(rs.commandBuffer, *none, 0);
+    for (auto& [key, blas] : g_Blas) DropBlas(rs, blas);
+    g_Blas.clear();
+    g_BlasCount = 0;
+}
+
+// Builds new BLASes and the TLAS from the scene recorded with the event, and applies the table writes made before it.
 void BuildScene(uint32_t sceneId)
 {
     if (!g_Rt || !(g_Status & S_DeviceReady)) { Log(true, "Build called without a ray tracing device (status 0x%x)", g_Status); return; }
@@ -1009,7 +1099,7 @@ void BuildScene(uint32_t sceneId)
         bool exists = false;
         if (auto built = g_Blas.find(keys[i]); built != g_Blas.end())
         {
-            built->second.lastUsed = g_Frame;
+            built->second.lastUsed = g_BuildCount;
             if (!built->second.deforming || built->second.version == m.version) continue;
             exists = true;
         }
@@ -1101,12 +1191,7 @@ void BuildScene(uint32_t sceneId)
     if (g_BuildLogs++ < 3)
         Log(false, "Build: %zu meshes (%zu new), %zu instances, %zu table writes", scene.meshes.size(), pending.size(), scene.instances.size(), table.size());
 
-    // Refits write structures that earlier traces in this command buffer may have read.
-    bool refits = false;
-    for (const PendingBlas& p : pending) refits = refits || p.exists;
-    if (refits)
-        Barrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR,
-            VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR);
+    BarrierBeforeBuilds(cmd);
     for (const PendingBlas& p : pending)
     {
         const MeshDesc& m = *p.mesh;
@@ -1201,7 +1286,7 @@ void BuildScene(uint32_t sceneId)
             vkCmdBuildAccelerationStructuresKHR(cmd, 1, &b, &rangePointer);
             blas.refits = refit ? blas.refits + 1 : 0;
             blas.version = m.version;
-            blas.lastUsed = g_Frame;
+            blas.lastUsed = g_BuildCount;
             continue;
         }
         Accel blas;
@@ -1217,7 +1302,7 @@ void BuildScene(uint32_t sceneId)
         b.dstAccelerationStructure = blas.handle;
         b.scratchData.deviceAddress = AlignUp(scratch.address, g_ScratchAlignment);
         vkCmdBuildAccelerationStructuresKHR(cmd, 1, &b, &rangePointer);
-        g_Blas[p.key] = {blas, g_Frame};
+        g_Blas[p.key] = {blas, g_BuildCount};
         Log(false, "Built BLAS: %u geometries (%u with micromaps), %u triangles (%llu bytes)", m.geometryCount, micromaps, total,
             (unsigned long long)size.accelerationStructureSize);
     }
@@ -1225,9 +1310,10 @@ void BuildScene(uint32_t sceneId)
         Barrier(cmd, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
             VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR);
 
-    uint32_t slotIndex = g_Frame++ % kSlots;
-    Slot& slot = g_Slots[slotIndex];
-    auto* instances = static_cast<VkAccelerationStructureInstanceKHR*>(slot.instances.mapped);
+    g_BuildCount++;
+    InstanceBuffer* instanceBuffer = TakeInstanceBuffer((uint32_t)std::min<size_t>(scene.instances.size(), kMaxInstances), rs);
+    if (!instanceBuffer) { Log(true, "Instance buffer allocation failed"); return; }
+    auto* instances = static_cast<VkAccelerationStructureInstanceKHR*>(instanceBuffer->buffer.mapped);
     uint32_t count = 0;
     for (const InstanceDesc& src : scene.instances)
     {
@@ -1242,33 +1328,12 @@ void BuildScene(uint32_t sceneId)
         dst.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR | src.flags;
         dst.accelerationStructureReference = blas->second.accel.address;
     }
-    VkAccelerationStructureGeometryKHR tg{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
-    tg.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
-    tg.geometry.instances = {VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR};
-    tg.geometry.instances.data.deviceAddress = slot.instances.address;
-    VkAccelerationStructureBuildGeometryInfoKHR tb{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
-    tb.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
-    tb.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
-    tb.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
-    tb.geometryCount = 1;
-    tb.pGeometries = &tg;
-    tb.dstAccelerationStructure = slot.tlas.handle;
-    tb.scratchData.deviceAddress = AlignUp(slot.scratch.address, g_ScratchAlignment);
-    VkAccelerationStructureBuildRangeInfoKHR tr{count, 0, 0, 0};
-    const VkAccelerationStructureBuildRangeInfoKHR* tranges = &tr;
-    vkCmdBuildAccelerationStructuresKHR(cmd, 1, &tb, &tranges);
-    Barrier(cmd, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
-        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR);
-
-    VkWriteDescriptorSetAccelerationStructureKHR extraWrite{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR, nullptr, 1, &slot.tlas.handle};
-    VkWriteDescriptorSet extra{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, &extraWrite, g_ExtraSets[slotIndex], 0, 0, 1, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR};
-    vkUpdateDescriptorSets(g_Device, 1, &extra, 0, nullptr);
-    g_CurrentExtra = g_ExtraSets[slotIndex];
+    BuildTopLevel(cmd, *instanceBuffer, count);
 
     // A mesh that changes gets a new BLAS each time; the old ones go once no recent scene used them.
     for (auto it = g_Blas.begin(); it != g_Blas.end();)
     {
-        if (it->second.lastUsed + kBlasKeepBuilds >= g_Frame) { ++it; continue; }
+        if (it->second.lastUsed + kBlasKeepBuilds >= g_BuildCount) { ++it; continue; }
         DropBlas(rs, it->second);
         it = g_Blas.erase(it);
     }
@@ -1751,7 +1816,6 @@ bool GetSwap(Program& program, VkPipeline carrier, Swap& out)
 
 bool SwapDispatch(VkCommandBuffer cmd, Program& program, VkPipeline carrier, uint32_t width, uint32_t height, uint32_t x, uint32_t y, uint32_t z)
 {
-    if (!g_CurrentExtra) { Fail(program, "No TLAS has been built yet"); return false; }
     Swap swap;
     if (!GetSwap(program, carrier, swap)) return false;
     uint32_t ring = g_SizeIndex++ % kSizeRing;
@@ -1760,7 +1824,7 @@ bool SwapDispatch(VkCommandBuffer cmd, Program& program, VkPipeline carrier, uin
     size[0] = width ? width : x * 8;
     size[1] = height ? height : y * 4;
     size[2] = size[3] = 0;
-    VkDescriptorSet sets[2] = {g_CurrentExtra, g_TableSet};
+    VkDescriptorSet sets[2] = {g_ExtraSet, g_TableSet};
     uint32_t offset = ring * kSizeStride;
     if (!program.callables.empty())
     {
@@ -1807,6 +1871,8 @@ void UNITY_INTERFACE_API OnArm(int, void* data)
         if (it != g_Programs.end()) program = it->second;
     }
     if (!program) { Log(true, "Arm: unknown program %p", data); return; }
+    // Asked here and not at the dispatch, which may be recorded after later builds. Without an arm, the carrier runs unchanged.
+    if (!g_Tlas.built) { Fail(*program, "No TLAS has been built yet"); return; }
     UnityVulkanRecordingState rs{};
     g_Vk->CommandRecordingState(&rs, kUnityVulkanGraphicsQueueAccess_DontCare);
     if (rs.currentFrameNumber) UpdateSync(rs);
@@ -2041,14 +2107,7 @@ void UNITY_INTERFACE_API OnCollect(int, void*)
     UnityVulkanRecordingState rs{};
     if (!(g_Status & S_DeviceReady) || !g_Vk->CommandRecordingState(&rs, kUnityVulkanGraphicsQueueAccess_DontCare)) return;
     UpdateSync(rs);
-    if (g_IdleFrames > kBlasIdleFrames)
-    {
-        // The next build makes them again. Until then nothing may trace: the current scene still refers to them.
-        g_CurrentExtra = VK_NULL_HANDLE;
-        for (auto& [key, blas] : g_Blas) DropBlas(rs, blas);
-        g_Blas.clear();
-        g_BlasCount = 0;
-    }
+    if (g_IdleFrames > kBlasIdleFrames) DropAllBlases(rs);
     std::vector<std::shared_ptr<MicromapArray>> released;
     {
         std::lock_guard lock(g_OmmLock);
